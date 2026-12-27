@@ -1,0 +1,25 @@
+# Run from a directory unrelated to the dataset. Test --list with a tiny
+# catalog so that configuration checks do not depend on an engine or GPU.
+set(folder "${CMAKE_CURRENT_BINARY_DIR}/demo paths")
+file(MAKE_DIRECTORY "${folder}/config/dataset/v1.0-mini" "${folder}/alt/v1.0-mini")
+file(WRITE "${folder}/config/dataset/v1.0-mini/scene.json" "[{\"name\":\"configured\"}]")
+file(WRITE "${folder}/alt/v1.0-mini/scene.json" "[{\"name\":\"override\"}]")
+file(WRITE "${folder}/config/demo.json" "{\"dataRoot\":\"dataset\",\"engine\":\"missing.engine\"}")
+file(WRITE "${folder}/bad.json" "{\"engine\":123}")
+file(WRITE "${folder}/syntax.json" "{")
+function(expect status pattern)
+    execute_process(COMMAND "${DEMO}" ${ARGN}
+        WORKING_DIRECTORY "${folder}" RESULT_VARIABLE code
+        OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 15)
+    if(NOT "${code}" STREQUAL "${status}" OR NOT "${output}${errors}" MATCHES "${pattern}")
+        message(FATAL_ERROR "Unexpected result for ${ARGN} (${code}): ${output}${errors}")
+    endif()
+endfunction()
+expect(0 "configured" --config config/demo.json --list)
+expect(0 "override" --root alt --list --config config/demo.json)
+expect(1 "Expected a non-empty path" --config bad.json --list)
+expect(1 "Invalid UTF-8 JSON" --config syntax.json --list)
+expect(1 "Cannot open configuration" --config missing.json --list)
+expect(1 "missing.engine" --check --config config/demo.json)
+expect(1 "override.engine" --engine override.engine --config config/demo.json --check)
+expect(1 "Choose either" --check --list)

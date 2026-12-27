@@ -1,0 +1,4 @@
+{
+  "dataRoot": "data/nuscenes",
+  "engine": "models/da3-small.engine"
+}

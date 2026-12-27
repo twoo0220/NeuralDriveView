@@ -1,0 +1,36 @@
+#pragma once
+#include "live_input.h"
+#include <vector>
+
+namespace ndv {
+struct Settings {
+#ifdef NDV_NATIVE_REPLAY
+    std::string depth = "tensorrt";
+    std::string root, engine, config, runtime;
+    bool check = false;
+#else
+    std::string root = "data/nuscenes";
+    std::string depth = "pytorch";
+#endif
+    std::string directory;
+    std::vector<std::string> scenes;
+    bool list = false, loop = false, rotate = false, temporal = true, transition = true;
+    bool groundFill = true;
+    unsigned history = maxRoadHistory, frames = 0;
+};
+#ifdef NDV_NATIVE_REPLAY
+void resolvePaths(Settings& settings);
+void checkFiles(const Settings& settings);
+#endif
+
+struct Replay {
+    virtual ~Replay() = default;
+    virtual void start(const std::string& scene) = 0;
+    virtual void pause(bool paused) = 0;
+    virtual PollResult poll(LiveInput&) = 0;
+    int device = 0;
+};
+bool selectScenes(Settings& settings, const std::vector<std::string>& names);
+void play(const Settings& settings, Replay& replay);
+void runDemo(Settings& settings);
+} // namespace ndv

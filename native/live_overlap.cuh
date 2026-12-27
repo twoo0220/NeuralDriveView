@@ -1,0 +1,233 @@
+#pragma once
+#include "live_surface.cuh"
+
+namespace ndv::overlap {
+using surface::width;
+using surface::height;
+using surface::pixels;
+
+struct Match {
+    float relative, weight;
+    float3 colour;
+    int camera;
+};
+
+// GRID order: front left, front, front right, back left, back, back right.
+// Compare only the two neighbouring lenses on the physical camera ring.
+__device__ constexpr int neighbours[6][2]={{3,1},{0,2},{1,5},{4,0},{5,3},{2,4}};
+constexpr int bins=161, edges=12;
+
+struct Balance {
+    unsigned histogram[edges][4][bins];
+    float shift[edges][4];
+};
+
+__device__ inline float bilinear(float a,float b,float c,float d,float x,float y) {
+    return (1-y)*(a+(b-a)*x)+y*(c+(d-c)*x);
+}
+
+__device__ inline float sample(const unsigned char* p,float x,float y) {
+    return bilinear(p[0],p[3],p[3*width],p[3*width+3],x,y);
+}
+
+__device__ inline bool continuous(float z,float other) {
+    return fabsf(other-z)<.055f*z;
+}
+
+__device__ inline float border(float x) {
+    return fminf(x+.5f,width-.5f-x);
+}
+
+__device__ inline void vote(unsigned* histogram,float value,float step) {
+    const int k=80+__float2int_rn(value/step);
+    if (k>=0 && k<bins) atomicAdd(histogram+k,1u);
+}
+
+// A broad search estimates systematic differences between cameras. Never
+// copy pixels from these tentative correspondences into a neighbouring view.
+__device__ inline void survey(Balance* balance,int edge,float ratio,
+                              const unsigned char* left,const float3& delta) {
+    auto& h=balance->histogram[edge];
+    vote(h[0],logf(ratio),.005f);
+    const float offsets[]={delta.x,delta.y,delta.z};
+    for (int k=0;k<3;++k) {
+        const float a=left[k], b=a+offsets[k];
+        if (a<12 || b<12 || a>243 || b>243) continue;
+        // Log odds let the eventual adjustment preserve black and white.
+        vote(h[k+1],logf(b*(255-a)/(a*(255-b))),.02f);
+    }
+}
+
+__device__ inline bool median(const unsigned* h,int radius,int& centre) {
+    unsigned n=0, sum=0;
+    for (int i=0;i<bins;++i) n+=h[i];
+    if (n<100) return false;
+    centre=0;
+    while (2*(sum+h[centre])<n) sum+=h[centre++];
+    unsigned nearCount=0;
+    for (int k=max(0,centre-radius);k<=min(bins-1,centre+radius);++k) nearCount+=h[k];
+    return nearCount*2>=n;
+}
+
+// Require reciprocal agreement: the right edge of one camera and the left
+// edge of its neighbour should predict opposite offsets.
+__global__ void solve(Balance* balance,CameraRig rig,bool continuousFrame) {
+    const int edge=blockIdx.x, k=threadIdx.x;
+    const int c=edge/2, other=neighbours[c][edge%2], opposite=2*other+1-edge%2;
+    const int radius=k==0 ? 15 : 16;
+    int a,b;
+    // One thread for depth and one per colour channel.
+    __shared__ float correction[4];
+    __shared__ int valid[4];
+    valid[k]=median(balance->histogram[edge][k],radius,a) &&
+             median(balance->histogram[opposite][k],radius,b) && abs(a+b-160)<=radius;
+    correction[k]=valid[k] ? (a-b)*(k==0 ? .005f : .02f)*.25f : 0.f;
+    __syncthreads();
+    float value=correction[k];
+    if (k>0) {
+        // A weak vote from a single channel must not tint neutral surfaces.
+        const int n=valid[1]+valid[2]+valid[3];
+        const float brightness=(correction[1]+correction[2]+correction[3])/max(1,n);
+        const float chroma=n==3 ? fminf(.065f,fmaxf(-.065f,value-brightness)) : 0.f;
+        value=n>=2 ? brightness+chroma : 0.f;
+    }
+    const float skew=fabsf(rig.cameras[c].seconds-rig.cameras[other].seconds);
+    const float limit=k==0 ? .095f : .50f;
+    const float target=fminf(limit,fmaxf(-limit,value))*(1-60*skew*skew);
+    float& shift=balance->shift[edge][k];
+    // Never carry a correction through a gap or a missing observation.
+    shift=continuousFrame && target*shift>0 ? .55f*shift+.45f*target : target;
+}
+
+__global__ void balanceEdges(const Balance* balance,float* depth,const unsigned char* rgb,unsigned char* output) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=LiveCuda::cameraCount) return;
+    const int x=i%width;
+    const auto& shift=balance->shift[2*(i/pixels)+(x>=width/2)];
+    const float t=__saturatef((132.f-border(float(x)))/104.f);
+    const float w=t*t*(3-2*t);
+    depth[i]*=expf(w*shift[0]);
+    for (int k=0;k<3;++k) {
+        const float v=rgb[3*i+k], gain=expf(w*shift[k+1]);
+        output[3*i+k]=static_cast<unsigned char>(__float2uint_rn(255*v*gain/(255-v+v*gain)));
+    }
+}
+
+// The camera poses already include ego motion between exposures. Work in
+// the shared rear-axle frame, before the renderer's midpoint translation.
+template<bool coarse>
+__global__ void match(const __grid_constant__ LiveInput input,const SceneStats* stats,
+                      Match* matches,Balance* balance) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=LiveCuda::cameraCount) return;
+    const int c=i/pixels, u=i%width, v=i%pixels/width;
+    if constexpr (coarse) {
+        if ((u&1) || (v&1) || border(float(u))>96) return;
+    } else matches[i]={};
+    const auto& a=input.cameras[c];
+    const float* source=input.depth+i;
+    const float scale=1+stats->scaleChange, z=*source*scale;
+    if (!(z>1 && z<65)) return;
+    // Do not transfer another lens's foreground into a silhouette.
+    if ((u>0 && !continuous(*source,source[-1])) ||
+        (u+1<width && !continuous(*source,source[1])) ||
+        (v>0 && !continuous(*source,source[-width])) ||
+        (v+1<height && !continuous(*source,source[width]))) return;
+    const float* r=a.pose;
+    const float x=(u-a.cx)*z/a.fx, y=(v-a.cy)*z/a.fy;
+    const float3 p={r[0]*x+r[1]*y+r[2]*z+r[3],r[4]*x+r[5]*y+r[6]*z+r[7],
+                    r[8]*x+r[9]*y+r[10]*z+r[11]};
+    Match best{};
+    for (int side=0;side<2;++side) {
+        if (coarse && side!=(u>=width/2)) continue;
+        const int other=neighbours[c][side];
+        const auto& b=input.cameras[other];
+        const float skew=fabsf(a.seconds-b.seconds);
+        if (!(skew<.100f)) continue;
+        const float* s=b.pose;
+        const float dx=p.x-s[3], dy=p.y-s[7], dz=p.z-s[11];
+        const float predicted=s[2]*dx+s[6]*dy+s[10]*dz;
+        if (!(predicted>1 && predicted<65)) continue;
+        const float bx=b.cx+b.fx*(s[0]*dx+s[4]*dy+s[8]*dz)/predicted;
+        const float by=b.cy+b.fy*(s[1]*dx+s[5]*dy+s[9]*dz)/predicted;
+        const int rows=other==4 ? surface::rearRows : height;
+        if (!(bx>=0 && bx<width-1 && by>=0 && by<rows-1)) continue;
+        const int j=other*pixels+int(by)*width+int(bx);
+        const float* q=input.depth+j;
+        if (!(q[0]>0 && continuous(q[0],q[1]) && continuous(q[0],q[width]) &&
+              continuous(q[0],q[width+1]))) continue;
+        const float du=bx-int(bx), dv=by-int(by);
+        const float measured=scale*bilinear(q[0],q[1],q[width],q[width+1],du,dv);
+        const float time=skew/.100f;
+        if (coarse) {
+            if (fabsf(bx-u)<width/2 || fabsf(measured-predicted)>.36f*predicted) continue;
+        } else if (fabsf(measured-predicted)>fminf(1.f,(.10f-.045f*time)*predicted)) continue;
+
+        // Put the measured point back on b's ray, then project it into a.
+        const float offset=measured/predicted-1;
+        const float ax=x+offset*(r[0]*dx+r[4]*dy+r[8]*dz);
+        const float ay=y+offset*(r[1]*dx+r[5]*dy+r[9]*dz);
+        const float az=z+offset*(r[2]*dx+r[6]*dy+r[10]*dz);
+        if (az<=1) continue;
+        const float ex=a.fx*ax/az+a.cx-u, ey=a.fy*ay/az+a.cy-v;
+        const float error=ex*ex+ey*ey;
+        if (error>(coarse ? 64.f : 9.f)) continue;
+        const auto left=input.rgb+3*i, right=input.rgb+3*j;
+        const float3 delta={sample(right,du,dv)-left[0],sample(right+1,du,dv)-left[1],
+                            sample(right+2,du,dv)-left[2]};
+        if constexpr (coarse) {
+            survey(balance,2*c+side,measured/predicted,left,delta);
+            continue;
+        }
+        const float contrast=fmaxf(fabsf(delta.x),fmaxf(fabsf(delta.y),fabsf(delta.z)));
+        if (contrast>52-24*time) continue;
+        // Favour the less peripheral ray and reduce influence continuously
+        // for large skew, reprojection error and photometric disagreement.
+        const float blend=(border(bx)+2)/(border(bx)+border(float(u))+4);
+        const float weight=(.15f+.60f*blend)*(1-time*time)/
+                           (1+.20f*error+contrast*contrast/(36.f*36.f));
+        if (weight>best.weight) best={(az-z)/z,weight,delta,other};
+    }
+    if constexpr (!coarse) matches[i]=best;
+}
+
+__device__ inline float clipped(float x,float limit) {
+    return fminf(limit,fmaxf(-limit,x));
+}
+
+// Smooth corrections, never the underlying texture. Each thread writes only
+// its own depth, and neighbours read exclusively from the frozen match map.
+__global__ void apply(const Match* matches,float* depth,const unsigned char* rgb,unsigned char* output) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=LiveCuda::cameraCount) return;
+    const auto& centre=matches[i];
+    rgb+=3*i;
+    output+=3*i;
+    if (centre.weight<=0) return;
+    const int u=i%width, v=i%pixels/width;
+    float total=0, dz=0, dr=0, dg=0, db=0;
+    int support=0;
+    for (int y=-2;y<=2;++y) for (int x=-2;x<=2;++x) {
+        if (u+x<0 || u+x>=width || v+y<0 || v+y>=height) continue;
+        const int step=y*width+x;
+        const auto& m=matches[int(i)+step];
+        if (m.weight<=0 || m.camera!=centre.camera ||
+            fabsf(m.relative-centre.relative)>.035f || surface::contrast(rgb,rgb+3*step)>36) continue;
+        const float w=m.weight/(1+x*x+y*y);
+        total+=w;
+        dz+=w*m.relative;
+        dr+=w*m.colour.x;
+        dg+=w*m.colour.y;
+        db+=w*m.colour.z;
+        ++support;
+    }
+    if (support<5) return;
+    const float factor=centre.weight*fminf(1.f,support*.1f)/total;
+    depth[i]*=1+clipped(factor*dz,.035f);
+    const float shift[]={dr,dg,db};
+    for (int k=0;k<3;++k) {
+        const float value=output[k]+clipped(factor*shift[k],12.f);
+        output[k]=static_cast<unsigned char>(__float2uint_rn(fminf(255.f,fmaxf(0.f,value))));
+    }
+}
+} // namespace ndv::overlap
