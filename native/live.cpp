@@ -42,6 +42,8 @@ public:
         profile = cuda.start!=nullptr;
         showMotion = traceMotion;
         rotate = cb.rotate != 0;
+        cuda.stabilizeBackground=cb.stabilizeBackground;
+        cuda.refineDistance=cb.refineDistance;
         captureIndex = cb.captureIndex;
         capture = cb.capture;
         const auto pool = device.createCommandPoolUnique({{},family});
@@ -79,7 +81,7 @@ public:
                 (!index && (input.previousIndex || input.historyCount)))
                 throw std::runtime_error("Invalid or out-of-order depth input");
             if (profile) checkCuda(cudaEventRecord(cuda.start,cuda.stream),"generate start");
-            cuda.generate(input,source.groundFill);
+            cuda.generate(input,source.groundFill,source.edgeFill,source.motionShape);
             index = input.index;
             received = prepareStart;
         } else if (!index || (!cuda.inTransition() && highlighted==showMotion &&
@@ -98,22 +100,21 @@ public:
         const bool animate = (updated || pending) && source.transition && !source.isPaused() &&
                              !(capture && index>=captureIndex);
         const float age = animate ? std::chrono::duration<float>(prepareStart-received).count() : -1.f;
-        const unsigned visible = cuda.order(view,writable,showMotion,age);
+        const unsigned visible = cuda.orderForVulkan(view,writable,showMotion,age);
         if (traceTransition && (updated || pending))
             std::fprintf(stderr,"Transition frame=%u input=%d active=%d static=%u\n",
                          index,int(updated),int(cuda.inTransition()),cuda.fused());
         highlighted = showMotion;
         if (updated && traceMotion) {
             const auto& s = cuda.statistics();
-            std::fprintf(stderr,"Motion frame=%u candidates=%u tracked=%u longest=%u excluded=%u\n",
-                         index,s.candidates,s.tracked,s.longest,s.excluded);
+            std::fprintf(stderr,"Motion frame=%u candidates=%u tracked=%u longest=%u excluded=%u recovered=%u shaped=%u\n",
+                         index,s.candidates,s.tracked,s.longest,s.excluded,s.recovered,s.shaped);
         }
         writable=nullptr;
         timing.cudaHost=LiveTiming::since(prepareStart);
         if (profile) {
             if (updated) checkCuda(cudaEventElapsedTime(&timing.generate,cuda.start,cuda.generated),"generate ms");
             checkCuda(cudaEventElapsedTime(&timing.handoff,cuda.waiting,cuda.acquired),"handoff ms");
-            checkCuda(cudaEventElapsedTime(&timing.sort,cuda.ordering,cuda.ordered),"order ms");
         }
         next->renderer.setOrderedCount(visible);
         const auto signalStart=LiveTiming::Clock::now();
@@ -131,11 +132,21 @@ public:
     }
 
     bool presented() override {
+        // Read profiling timestamps after submission, never hold up the
+        // external signal just to measure the remaining sort and gather.
+        if (profile && ready) {
+            checkCuda(cudaEventSynchronize(cuda.ordered),"profile order completion");
+            checkCuda(cudaEventElapsedTime(&timing.sort,cuda.ordering,cuda.ordered),"order ms");
+        }
         if (index) source.presented(index,static_cast<unsigned>(current->renderer.submittedCount()),
                                     cuda.fused(),cuda.adjusted(),cuda.scale());
         // The release is submitted. Queue its wait during the frame limiter's
         // idle time. Never wait twice on the same binary semaphore.
-        if (current && !eof && !writable) queueReuse();
+        if (current && !eof && !writable) {
+            const auto begin=LiveTiming::Clock::now();
+            queueReuse();
+            if (profile) timing.reuseHost=LiveTiming::since(begin);
+        }
         return !eof;
     }
 };

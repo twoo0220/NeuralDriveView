@@ -15,7 +15,9 @@ struct Settings {
     std::string directory;
     std::vector<std::string> scenes;
     bool list = false, loop = false, rotate = false, temporal = true, transition = true;
-    bool groundFill = true;
+    bool groundFill = true, edgeFill = true, motionShape = true;
+    bool stabilizeBackground = true;
+    bool refineDistance = true;
     unsigned history = maxRoadHistory, frames = 0;
 };
 #ifdef NDV_NATIVE_REPLAY

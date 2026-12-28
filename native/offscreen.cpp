@@ -324,6 +324,34 @@ void verifyOffscreen(VkPhysicalDevice physical, VkDevice logical, VkQueue graphi
             checkGaussianImage(fixture,camera,rect.extent,normal.color.data(),normal.depth.data(),yaw);
         }
         std::cout << "PASS: Gaussian projection, sorting, RGBA blending and depth preservation\n";
+        // Observe a white road sample and a raised control from above.
+        // Translate the car (heading +Y) over the same point for each tyre.
+        const Camera top{{0,0,6,0},{1,0,0,0},{0,-1,0,0},{0,0,-1,0},
+                         {1.8f*height/width,1.8f,.1f,30}};
+        std::vector<Gaussian> samples;
+        for (float z : {0.f,.6f})
+            samples.push_back({z,0,z,1, 0,0,0,1, .04f,.04f,.01f,1, 1,1,1,0});
+        GaussianRenderer probes(gpu,device,queue,family,samples);
+        Drive::View view{{&probes,top,0,{}}};
+        draw(top,0,normal,Scene::Planes,&view);
+        const size_t center=(height/2)*width+width/2;
+        const auto road=normal.color[center], raised=normal.color[center+54];
+        if (road[0]<200 || raised[0]<200) throw std::runtime_error("Missing shadow probes");
+        auto brightness=[&](float x,float y) {
+            view.vehicle={y,-x,0,1};
+            draw(top,0,normal,Scene::Planes,&view);
+            if (normal.color[center+54]!=raised || normal.color[center][3]!=road[3])
+                throw std::runtime_error("Contact shadow changed raised colour or road coverage");
+            return normal.color[center][0];
+        };
+        const auto chassis=brightness(0,0), edge=brightness(0,1.1f);
+        if (!chassis || chassis>=edge || edge>=road[0] || brightness(0,2)!=road[0])
+            throw std::runtime_error("Invalid chassis shadow falloff");
+        for (float x : {-halfWheelbase,halfWheelbase})
+            for (float y : {-.82f,.82f})
+                if (brightness(x,y)>=chassis)
+                    throw std::runtime_error("Missing wheel contact shadow");
+        std::cout << "PASS: four rotated contacts, chassis falloff and raised control\n";
         return;
     }
     Frame reversed, isolated, combined;

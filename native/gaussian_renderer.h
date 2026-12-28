@@ -31,7 +31,7 @@ private:
     Device device;
     uint32_t prefixCount;
     uint32_t orderedCapacity = 0;
-    void bindStorage(PhysicalDevice gpu, Buffer buffer, size_t count);
+    void bindStorage(Buffer buffer, size_t count);
     std::vector<uint8_t> motion;
     UniqueDeviceMemory sceneMemory, indexMemory;
     UniqueBuffer sceneBuffer, indices;

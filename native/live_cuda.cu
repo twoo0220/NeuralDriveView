@@ -1,9 +1,11 @@
 #include "live_cuda.h"
 #include "live_road.cuh"
 #include "live_surface.cuh"
+#include "live_background.cuh"
 #include "live_ground_fill.cuh"
 #include "live_overlap.cuh"
 #include "live_temporal.cuh"
+#include "live_stability.cuh"
 #include "live_motion.cuh"
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
@@ -16,6 +18,23 @@ namespace {
 constexpr int width = 336, height = 196, pixels = width*height;
 constexpr int threads = 256;
 constexpr unsigned blocks(unsigned n) { return (n+threads-1)/threads; }
+
+// Only temporary values live here. Every generation, sort and gather is
+// enqueued on the same stream. A later phase may overwrite the entire block.
+struct GenerationWork {
+    overlap::Match matches[LiveCuda::cameraCount];
+    float depth[2][LiveCuda::cameraCount];
+    unsigned char rgb[3*LiveCuda::cameraCount];
+    motion::Flow flows[motion::count];
+    stability::Region regions[6*stability::tiles];
+    float roadScales[6*maxRoadHistory], bands[12], cameraScales[6], scaleVotes[6];
+};
+
+// CUB temporary storage follows the four arrays at a cudaMalloc-aligned offset.
+struct alignas(256) OrderWork {
+    unsigned keys[LiveCuda::capacity], sortedKeys[LiveCuda::capacity];
+    unsigned ids[LiveCuda::capacity], sortedIds[LiveCuda::capacity];
+};
 
 void check(cudaError_t err, const char* where) {
     if (err != cudaSuccess) throw std::runtime_error(std::string(where)+": "+cudaGetErrorString(err));
@@ -79,9 +98,13 @@ __device__ Tangent tangent(const float* p,const unsigned char* rgb,int i,int str
     return {d*dz,edge,behind};
 }
 
-__global__ void generateScene(Gaussian* scene, const __grid_constant__ LiveInput input,const SceneStats* stats) {
+__global__ void generateScene(Gaussian* scene, const __grid_constant__ LiveInput input,const SceneStats* stats,
+                              const float* original) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=LiveCuda::cameraCount) return;
+    // A second pass rebuilds only the corrected background. Preserve motion
+    // adjustments and the original surface axes everywhere else.
+    if (original && original[i]==input.depth[i]) return;
     const int channel=i/pixels, u=i%width, v=(i%pixels)/width;
     const auto& cam=input.cameras[channel];
     const float* r=cam.pose;
@@ -121,22 +144,27 @@ __global__ void generateScene(Gaussian* scene, const __grid_constant__ LiveInput
               linear(rgb[0]),linear(rgb[1]),linear(rgb[2]),cam.seconds};
 }
 
-// Compose before culling and sorting. Neither of the two observation buffers
-// is ever used as a render target, including when an update interrupts a fade.
-__global__ void compose(const Gaussian* scene,const Gaussian* previous,Gaussian* display,
-                        const TemporalLink* links,const unsigned char* streak,
-                        const unsigned char* mask,const unsigned char* priorMask,
-                        TransitionPose pose,unsigned active) {
-    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i>=active) return;
-    if (!(scene[i].opacity>0)) { display[i].opacity=0; return; }
-    auto g=scene[i];
+// Culling and gathering must see exactly the same intermediate pose.
+// Compute it in registers, keeping both observations immutable. Only
+// camera samples have temporal links, so one ground grid is sufficient.
+struct RenderView {
+    const Gaussian *scene, *previous, *ground;
+    const TemporalLink* links;
+    const unsigned char *streak, *mask, *priorMask;
+    TransitionPose pose;
+
+    __device__ const Gaussian& at(unsigned i) const {
+        return i<LiveCuda::cameraCount ? scene[i] : ground[i-LiveCuda::cameraCount];
+    }
+    __device__ __forceinline__ Gaussian compose(unsigned i) const;
+};
+
+__device__ __forceinline__ Gaussian RenderView::compose(unsigned i) const {
+    auto g=at(i);
+    if (pose.weight<=0) return g;
     if (i<LiveCuda::cameraCount) {
         const auto link=links[i];
-        if (mask[i] || (link.prior>=0 && priorMask[link.prior])) {
-            display[i]=g;
-            return;
-        }
+        if (mask[i] || (link.prior>=0 && priorMask[link.prior])) return g;
         // Only the static correspondences accepted by temporal fusion may
         // borrow appearance. Never copy an old silhouette into a new frame.
         if (streak[i]) {
@@ -153,36 +181,43 @@ __global__ void compose(const Gaussian* scene,const Gaussian* previous,Gaussian*
     const float s=pose.sinHalf, c=pose.cosHalf;
     const float sn=2*s*c, cs=1-2*s*s;
     const float x=g.x, y=g.y;
-    g.x=cs*x-sn*y+pose.x;
-    g.y=sn*x+cs*y+pose.y;
+    // Use the same rounding order for the sort key and the final centre.
+    g.x=fmaf(cs,x,-sn*y)+pose.x;
+    g.y=fmaf(cs,y,sn*x)+pose.y;
     const float qx=g.qx, qz=g.qz;
     g.qx=c*qx-s*g.qy; g.qy=c*g.qy+s*qx;
     g.qz=c*qz+s*g.qw; g.qw=c*g.qw-s*qz;
-    display[i]=g;
+    return g;
 }
 
 __device__ float project(V p,const float* axis) {
     return p.x*axis[0]+p.y*axis[1]+p.z*axis[2];
 }
 
-__global__ void keyScene(const Gaussian* scene,LiveView view,unsigned* keys,unsigned* ids,unsigned* count,unsigned active) {
+constexpr unsigned backgroundBit=0x80000000u;
+__global__ void keyScene(RenderView scene,LiveView view,unsigned* keys,unsigned* ids,unsigned* count,
+                         unsigned active,const unsigned* background,unsigned total) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i>=active) return;
-    const Gaussian& g=scene[i];
+    if (i>=total) return;
+    const bool extra=i>=active;
+    unsigned id=i;
+    if (extra) id=i-active<LiveCuda::cameraCount/16 ? background[i-active] : 0xffffffffu;
     unsigned key=0;
-    if (g.opacity>0) {
+    if (id!=0xffffffffu && scene.at(id).opacity>0) {
+        const auto g=scene.compose(id);
         V p{g.x-view.eye[0],g.y-view.eye[1],g.z-view.eye[2]};
         const float z=project(p,view.forward);
         const float* k=view.projection;
         if (z>k[2] && z<k[3] && fabsf(project(p,view.right)*k[0])<=1.351f*z &&
             fabsf(project(p,view.down)*k[1])<=1.351f*z) {
-            // Draw historical road behind all current observations, including
-            // those whose estimated depth falls below the ground plane.
-            key=i<LiveCuda::cameraCount ? __float_as_uint(z) : 0xffffffffu;
+            // Back to front: road, supplemental background, original surfaces.
+            // Preserve depth ordering within each camera layer.
+            key=id>=LiveCuda::cameraCount ? 0xffffffffu :
+                __float_as_uint(z) | (extra ? backgroundBit : 0u);
         }
     }
     keys[i]=key;
-    ids[i]=i;
+    ids[i]=id | (extra ? backgroundBit : 0u);
     // Positive float bits sort in depth order. Culled entries go last.
     static_assert(LiveCuda::capacity%32==0 && LiveCuda::cameraCount%32==0 && threads%32==0);
     const unsigned mask=__ballot_sync(0xffffffffu,key!=0);
@@ -190,10 +225,14 @@ __global__ void keyScene(const Gaussian* scene,LiveView view,unsigned* keys,unsi
 }
 
 // A patch seen nearly edge-on by its source camera can become a long streak
-// from another Orbit angle. Bound its projected major axis (one sigma) to
-// 1.4% of viewport height, retaining at least twice the minor radius.
-__device__ void limitProjectedAxis(Gaussian& g,const LiveView& view) {
-    if (g.sx<=2*g.sy) return;
+// from another Orbit angle. Tighten the screen-space limit gradually for
+// distant surfaces. Keep a minimum aspect ratio to avoid opening cracks.
+__device__ void limitProjectedAxis(Gaussian& g,const LiveView& view,bool refineDistance) {
+    if (g.sx<=1.5f*g.sy) return;
+    const float farWeight=refineDistance ?
+        __saturatef((g.x*g.x+g.y*g.y+g.z*g.z-100.f)/384.f) : 0.f;
+    const float floor=(2-.5f*farWeight)*g.sy;
+    if (g.sx<=floor) return;
     const V p{g.x-view.eye[0],g.y-view.eye[1],g.z-view.eye[2]};
     const float z=project(p,view.forward);
     const V axis{1-2*(g.qy*g.qy+g.qz*g.qz),
@@ -202,16 +241,26 @@ __device__ void limitProjectedAxis(Gaussian& g,const LiveView& view) {
     const float u=project(axis,view.right)-project(p,view.right)*dz;
     const float v=project(axis,view.down)-project(p,view.down)*dz;
     const float stretch=view.projection[1]*sqrtf(u*u+v*v);
-    if (stretch*g.sx>.028f*z) g.sx=fmaxf(2*g.sy,.028f*z/stretch);
+    const float limit=(.028f-.014f*farWeight)*z;
+    if (stretch*g.sx>limit) g.sx=fmaxf(floor,limit/stretch);
 }
 
-__global__ void gather(const Gaussian* scene,const unsigned* ids,Gaussian* out,const unsigned* count,
-                       const unsigned char* highlight,LiveView view) {
+__global__ void gather(RenderView scene,const unsigned* ids,Gaussian* out,const unsigned* count,
+                       const unsigned char* highlight,LiveView view,bool refineDistance) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=*count) return;
-    const unsigned id=ids[i];
-    auto g=scene[id];
-    if (id<LiveCuda::cameraCount) limitProjectedAxis(g,view);
+    const bool extra=(ids[i]&backgroundBit)!=0;
+    const unsigned id=ids[i]&~backgroundBit;
+    auto g=scene.compose(id);
+    if (extra) {
+        // A soft underlay covers a few source pixels without lengthening
+        // already stretched axes or changing the measured centre and colour.
+        const float radius=fminf(.30f,3.5f*g.sy);
+        g.sx=fmaxf(g.sx,radius);
+        g.sy=fmaxf(g.sy,radius);
+        g.opacity*=.60f;
+    }
+    if (id<LiveCuda::cameraCount) limitProjectedAxis(g,view,refineDistance);
     if (highlight && id<LiveCuda::cameraCount && highlight[id]) {
         g.r=1.f;
         g.g=highlight[id]==2 ? .04f : .65f;
@@ -229,33 +278,27 @@ LiveCuda::LiveCuda(bool profile) {
         if (profile)
             for (auto event : {&start,&generated,&ordering,&ordered,&waiting,&acquired})
                 check(cudaEventCreate(event),"profile event");
-        check(cudaMalloc(&scene,capacity*sizeof(Gaussian)),"scene");
-        check(cudaMalloc(&previous,capacity*sizeof(Gaussian)),"previous scene");
-        check(cudaMalloc(&display,capacity*sizeof(Gaussian)),"transition scene");
+        check(cudaMalloc(&scene,cameraCount*sizeof(Gaussian)),"camera scene");
+        check(cudaMalloc(&previous,cameraCount*sizeof(Gaussian)),"previous camera scene");
+        check(cudaMalloc(&ground,roadSide*roadSide*sizeof(Gaussian)),"ground grid");
+        check(cudaMalloc(&background,backgroundSlots*sizeof(unsigned)),"background tiles");
         check(cudaMalloc(&links,cameraCount*sizeof(TemporalLink)),"temporal links");
         check(cudaMalloc(&streak,cameraCount),"matched pixels");
         check(cudaMalloc(&priorStreak,cameraCount),"previous matches");
         for (auto dst : {&luma,&priorLuma,&mask,&priorMask})
             check(cudaMalloc(dst,cameraCount),"motion images");
-        check(cudaMalloc(&flows,motion::count*sizeof(motion::Flow)),"motion observations");
         for (auto dst : {&tracks,&priorTracks})
             check(cudaMalloc(dst,motion::count*sizeof(motion::Track)),"motion tracks");
-        check(cudaMalloc(&roadScales,6*maxRoadHistory*sizeof(float)),"road scales");
         check(cudaMalloc(&floorCells,4*road::cells*sizeof(road::Cell)),"ground colour fields");
-        check(cudaMalloc(&surfaceDepth,cameraCount*sizeof(float)),"refined depth");
-        check(cudaMalloc(&overlapMatches,cameraCount*sizeof(overlap::Match)),"camera overlaps");
         check(cudaMalloc(&edgeBalance,sizeof(overlap::Balance)),"overlap histograms");
-        check(cudaMalloc(&alignedRgb,3*cameraCount),"aligned RGB");
-        check(cudaMalloc(&bands,12*sizeof(float)),"ground bands");
-        check(cudaMalloc(&cameraScales,6*sizeof(float)),"camera scales");
-        for (auto dst : {&keys,&sortedKeys,&ids,&sortedIds})
-            check(cudaMalloc(dst,capacity*sizeof(unsigned)),"sort array");
-        check(cudaMalloc(&scaleVotes,6*sizeof(float)),"scale votes");
         check(cudaMalloc(&counters,sizeof(stats)),"scene counters");
+        check(cudaMallocHost(&readback,sizeof(stats)),"pinned scene counters");
+        check(cudaEventCreateWithFlags(&countReady,cudaEventDisableTiming),"count event");
         check(cudaMemsetAsync(counters,0,sizeof(stats),stream),"initialize counters");
-        check(cub::DeviceRadixSort::SortPairsDescending(nullptr,bytes,keys,sortedKeys,ids,sortedIds,
+        unsigned* empty=nullptr;
+        check(cub::DeviceRadixSort::SortPairsDescending(nullptr,bytes,empty,empty,empty,empty,
                                                          capacity,0,32,stream),"sort size");
-        check(cudaMalloc(&scratch,bytes),"sort scratch");
+        check(cudaMalloc(&workspace,std::max(sizeof(GenerationWork),sizeof(OrderWork)+bytes)),"live workspace");
     } catch (...) { reset(); throw; }
 }
 
@@ -263,16 +306,14 @@ void LiveCuda::reset() noexcept {
     if (stream) cudaStreamSynchronize(stream);
     for (auto event : {start,generated,ordering,ordered,waiting,acquired})
         if (event) cudaEventDestroy(event);
-    cudaFree(scratch);
+    cudaFree(workspace);
+    if (countReady) cudaEventDestroy(countReady);
+    if (readback) cudaFreeHost(readback);
     cudaFree(counters);
-    cudaFree(scaleVotes);
-    cudaFree(sortedIds);
-    cudaFree(ids);
-    cudaFree(sortedKeys);
-    cudaFree(keys);
     cudaFree(scene);
     cudaFree(previous);
-    cudaFree(display);
+    cudaFree(ground);
+    cudaFree(background);
     cudaFree(links);
     cudaFree(streak);
     cudaFree(priorStreak);
@@ -280,23 +321,16 @@ void LiveCuda::reset() noexcept {
     cudaFree(priorMask);
     cudaFree(luma);
     cudaFree(priorLuma);
-    cudaFree(flows);
     cudaFree(tracks);
     cudaFree(priorTracks);
-    cudaFree(roadScales);
     cudaFree(floorCells);
-    cudaFree(surfaceDepth);
-    cudaFree(overlapMatches);
     cudaFree(edgeBalance);
-    cudaFree(alignedRgb);
-    cudaFree(bands);
-    cudaFree(cameraScales);
     if (stream) cudaStreamDestroy(stream);
 }
 
 LiveCuda::~LiveCuda() { reset(); }
 
-void LiveCuda::generate(const LiveInput& input, bool groundFill) {
+void LiveCuda::generate(const LiveInput& input, bool groundFill, bool edgeFill, bool motionShape) {
     if (input.historyCount>maxRoadHistory) throw std::invalid_argument("Too many road observations");
     std::swap(previous,scene);
     std::swap(priorStreak,streak);
@@ -305,6 +339,17 @@ void LiveCuda::generate(const LiveInput& input, bool groundFill) {
     std::swap(priorTracks,tracks);
     check(cudaMemsetAsync(counters,0,sizeof(stats),stream),"clear fusion counters");
     // Work on private buffers. Road history keeps the original inference tensors.
+    auto* work=static_cast<GenerationWork*>(workspace);
+    float* surfaceDepth=work->depth[0];
+    float* backgroundDepth=work->depth[1];
+    auto* bands=work->bands;
+    auto* cameraScales=work->cameraScales;
+    auto* scaleVotes=work->scaleVotes;
+    auto* alignedRgb=work->rgb;
+    auto* overlapMatches=work->matches;
+    auto* flows=work->flows;
+    auto* regions=work->regions;
+    auto* roadScales=work->roadScales;
     surface::roadBands<<<12,threads,0,stream>>>(input,bands);
     check(cudaGetLastError(),"ground reference");
     surface::cameraScales<<<1,1,0,stream>>>(bands,cameraScales);
@@ -315,7 +360,7 @@ void LiveCuda::generate(const LiveInput& input, bool groundFill) {
     refined.depth=surfaceDepth;
     const bool continuous=lastIndex && input.previousIndex==lastIndex && input.index>lastIndex;
     const float gap=input.cameras[1].seconds-rig.cameras[1].seconds;
-    transition=continuous ? LiveTransition::between(gap,input.toPrevious) : LiveTransition{};
+    transition=continuous ? LiveTransition::between(gap,input.toPrevious,stabilizeBackground) : LiveTransition{};
     interpolating=false;
     if (continuous) {
         temporal::scaleVotes<<<6,threads,0,stream>>>(previous,rig,refined,scaleVotes);
@@ -340,7 +385,7 @@ void LiveCuda::generate(const LiveInput& input, bool groundFill) {
     overlap::apply<<<blocks(cameraCount),threads,0,stream>>>(overlapMatches,surfaceDepth,input.rgb,alignedRgb);
     check(cudaGetLastError(),"camera overlap correction");
     active=cameraCount;
-    generateScene<<<blocks(cameraCount),threads,0,stream>>>(scene,refined,counters);
+    generateScene<<<blocks(cameraCount),threads,0,stream>>>(scene,refined,counters,nullptr);
     check(cudaGetLastError(),"generate");
     motion::grayscale<<<blocks(cameraCount),threads,0,stream>>>(input.rgb,luma);
     check(cudaGetLastError(),"motion luminance");
@@ -349,16 +394,41 @@ void LiveCuda::generate(const LiveInput& input, bool groundFill) {
         check(cudaGetLastError(),"motion search");
         motion::associate<<<blocks(motion::count),threads,0,stream>>>(flows,priorTracks,tracks,rig,refined,counters);
         check(cudaGetLastError(),"motion association");
-        motion::classify<<<blocks(cameraCount),threads,0,stream>>>(tracks,surfaceDepth,mask);
-        check(cudaGetLastError(),"motion mask");
-        temporal::match<<<blocks(cameraCount),threads,0,stream>>>(scene,previous,links,rig,input);
-        check(cudaGetLastError(),"temporal matching");
-        temporal::fuse<<<blocks(cameraCount),threads,0,stream>>>(scene,previous,links,streak,priorStreak,counters,mask,priorMask);
-        check(cudaGetLastError(),"temporal fusion");
+        motion::classify<<<blocks(cameraCount),threads,0,stream>>>(
+            tracks,flows,refined,mask,scene,previous,priorMask,rig,counters,motionShape);
+        check(cudaGetLastError(),"motion mask and shape");
     } else {
         check(cudaMemsetAsync(streak,0,cameraCount,stream),"reset temporal matches");
         check(cudaMemsetAsync(mask,0,cameraCount,stream),"reset motion mask");
         check(cudaMemsetAsync(tracks,0,motion::count*sizeof(motion::Track),stream),"reset tracks");
+    }
+    if (refineDistance) {
+        background::regularize<<<blocks(cameraCount),threads,0,stream>>>(refined,counters,mask,backgroundDepth);
+        check(cudaGetLastError(),"background inverse depth");
+        std::swap(surfaceDepth,backgroundDepth);
+        refined.depth=surfaceDepth;
+        generateScene<<<blocks(cameraCount),threads,0,stream>>>(scene,refined,counters,backgroundDepth);
+        check(cudaGetLastError(),"background surface axes");
+    }
+    if (continuous) {
+        if (stabilizeBackground && transition.duration>0) {
+            stability::estimate<<<6*stability::tiles,stability::side*stability::side,0,stream>>>(
+                scene,previous,rig,refined,mask,priorMask,links,regions);
+            check(cudaGetLastError(),"static depth consensus");
+            stability::correct<<<blocks(cameraCount),threads,0,stream>>>(
+                scene,surfaceDepth,links,regions,current,rig,luma,priorLuma);
+            check(cudaGetLastError(),"static geometry stabilization");
+        }
+        temporal::match<<<blocks(cameraCount),threads,0,stream>>>(scene,previous,links,rig,input);
+        check(cudaGetLastError(),"temporal matching");
+        temporal::fuse<<<blocks(cameraCount),threads,0,stream>>>(scene,previous,links,streak,priorStreak,counters,mask,priorMask);
+        check(cudaGetLastError(),"temporal fusion");
+    }
+    useBackground=edgeFill;
+    if (edgeFill) {
+        overlap::backgroundTiles<<<blocks(cameraCount),threads,0,stream>>>(
+            refined,scene,overlapMatches,mask,counters,background);
+        check(cudaGetLastError(),"occluded background");
     }
     lastIndex=input.index;
     rig=current;
@@ -366,7 +436,6 @@ void LiveCuda::generate(const LiveInput& input, bool groundFill) {
     const bool reuseFloor=floorReady && transition.duration>0;
     floorReady=groundFill;
     if (!hasHistory && !groundFill) return;
-    auto* ground=scene+cameraCount;
     if (hasHistory) {
         road::estimateRatios<<<6*input.historyCount,threads,0,stream>>>(input,roadScales);
         check(cudaGetLastError(),"ground ratios");
@@ -402,32 +471,40 @@ void LiveCuda::generate(const LiveInput& input, bool groundFill) {
                                                                      hasHistory,floorAnchor);
         check(cudaGetLastError(),"ground fill");
     }
-    active=capacity;
+    active=sceneCapacity;
 }
 
 unsigned LiveCuda::order(const LiveView& view, Gaussian* out, bool showMotion, float elapsed) {
+    const unsigned visible=orderForVulkan(view,out,showMotion,elapsed);
+    check(cudaStreamSynchronize(stream),"ordered Gaussians");
+    return visible;
+}
+
+unsigned LiveCuda::orderForVulkan(const LiveView& view, Gaussian* out, bool showMotion, float elapsed) {
     if (ordering) check(cudaEventRecord(ordering,stream),"ordering start");
     const auto pose=transition.sample(elapsed);
     interpolating=pose.weight>0;
-    const Gaussian* render=scene;
-    if (interpolating) {
-        compose<<<blocks(active),threads,0,stream>>>(scene,previous,display,links,streak,
-                                                   mask,priorMask,pose,active);
-        check(cudaGetLastError(),"transition");
-        render=display;
-    }
+    const RenderView render{scene,previous,ground,links,streak,mask,priorMask,pose};
+    auto* work=static_cast<OrderWork*>(workspace);
+    auto* scratch=static_cast<unsigned char*>(workspace)+sizeof(OrderWork);
     unsigned* count=&counters->visible;
     check(cudaMemsetAsync(count,0,sizeof(unsigned),stream),"clear count");
-    keyScene<<<blocks(active),threads,0,stream>>>(render,view,keys,ids,count,active);
+    const unsigned total=active+(useBackground ? backgroundSlots : 0);
+    keyScene<<<blocks(total),threads,0,stream>>>(render,view,work->keys,work->ids,count,active,background,total);
     check(cudaGetLastError(),"depth keys");
+    // keyScene is the last writer to the counters. All borrowed input
+    // tensors have also been consumed. Sort and gather use private data.
+    check(cudaMemcpyAsync(readback,counters,sizeof(stats),cudaMemcpyDeviceToHost,stream),"scene counters");
+    check(cudaEventRecord(countReady,stream),"count ready");
     auto available=bytes;
-    check(cub::DeviceRadixSort::SortPairsDescending(scratch,available,keys,sortedKeys,ids,sortedIds,
-                                                     active,0,32,stream),"depth sort");
-    gather<<<blocks(active),threads,0,stream>>>(render,sortedIds,out,count,showMotion ? mask : nullptr,view);
+    check(cub::DeviceRadixSort::SortPairsDescending(scratch,available,work->keys,work->sortedKeys,
+                                                     work->ids,work->sortedIds,
+                                                     total,0,32,stream),"depth sort");
+    gather<<<blocks(total),threads,0,stream>>>(render,work->sortedIds,out,count,showMotion ? mask : nullptr,view,refineDistance);
     check(cudaGetLastError(),"gather");
     if (ordered) check(cudaEventRecord(ordered,stream),"ordering end");
-    check(cudaMemcpyAsync(&stats,counters,sizeof(stats),cudaMemcpyDeviceToHost,stream),"scene counters");
-    check(cudaStreamSynchronize(stream),"ordered Gaussians");
+    check(cudaEventSynchronize(countReady),"visible count");
+    stats=*readback;
     return stats.visible;
 }
 } // namespace ndv

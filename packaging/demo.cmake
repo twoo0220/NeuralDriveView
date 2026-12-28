@@ -27,6 +27,8 @@ install(CODE "
 ")
 install(FILES "${depth_dir}/da3-small.engine" DESTINATION models
         COMPONENT LocalRuntime EXCLUDE_FROM_ALL)
+install(FILES "${depth_dir}/da3-small-fp16.engine" DESTINATION models
+        COMPONENT LocalFP16 EXCLUDE_FROM_ALL)
 install(FILES "${TENSORRT_ROOT}/bin/nvinfer_10.dll"
               "${CUDAToolkit_BIN_DIR}/cudart64_${CUDAToolkit_VERSION_MAJOR}.dll"
         DESTINATION . COMPONENT LocalRuntime EXCLUDE_FROM_ALL)

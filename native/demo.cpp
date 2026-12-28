@@ -45,6 +45,10 @@ Settings parse(int argc, wchar_t** argv) {
         else if (arg=="--no-temporal") s.temporal=false;
         else if (arg=="--no-transition") s.transition=false;
         else if (arg=="--no-ground-fill") s.groundFill=false;
+        else if (arg=="--no-edge-fill") s.edgeFill=false;
+        else if (arg=="--no-motion-shape") s.motionShape=false;
+        else if (arg=="--no-stabilization") s.stabilizeBackground=false;
+        else if (arg=="--no-far-refine") s.refineDistance=false;
         else if (arg=="--frames" || arg=="--ground-history") {
             const auto text=value();
             unsigned n{};
@@ -97,6 +101,10 @@ public:
         rotate=s.rotate;
         transition=s.transition && s.temporal;
         groundFill=s.groundFill && s.history!=0;
+        edgeFill=s.edgeFill;
+        motionShape=s.motionShape;
+        stabilizeBackground=s.stabilizeBackground;
+        refineDistance=s.refineDistance;
     }
     bool isPaused() const override { return paused; }
     void command(PlaybackKey key) override {
@@ -166,7 +174,9 @@ int wmain(int argc, wchar_t** argv) {
 #else
                          "         [--depth pytorch|torchscript] [--frames N per scene]\n"
 #endif
-                         "         [--ground-history 0|2..12] [--no-ground-fill] [--no-temporal] [--no-transition]\n";
+                         "         [--ground-history 0|2..12] [--no-ground-fill] [--no-edge-fill]\n"
+                         "         [--no-motion-shape] [--no-stabilization] [--no-far-refine]\n"
+                         "         [--no-temporal] [--no-transition]\n";
             return 0;
         }
         auto settings=ndv::parse(argc,argv);

@@ -113,6 +113,11 @@ __global__ void balanceEdges(const Balance* balance,float* depth,const unsigned 
     }
 }
 
+// Transform a direction or displacement into camera coordinates.
+__device__ inline float3 cameraAxes(const float* s,float x,float y,float z) {
+    return {s[0]*x+s[4]*y+s[8]*z,s[1]*x+s[5]*y+s[9]*z,s[2]*x+s[6]*y+s[10]*z};
+}
+
 // The camera poses already include ego motion between exposures. Work in
 // the shared rear-axle frame, before the renderer's midpoint translation.
 template<bool coarse>
@@ -146,10 +151,11 @@ __global__ void match(const __grid_constant__ LiveInput input,const SceneStats* 
         if (!(skew<.100f)) continue;
         const float* s=b.pose;
         const float dx=p.x-s[3], dy=p.y-s[7], dz=p.z-s[11];
-        const float predicted=s[2]*dx+s[6]*dy+s[10]*dz;
+        const auto point=cameraAxes(s,dx,dy,dz);
+        const float predicted=point.z;
         if (!(predicted>1 && predicted<65)) continue;
-        const float bx=b.cx+b.fx*(s[0]*dx+s[4]*dy+s[8]*dz)/predicted;
-        const float by=b.cy+b.fy*(s[1]*dx+s[5]*dy+s[9]*dz)/predicted;
+        const float bx=b.cx+b.fx*point.x/predicted;
+        const float by=b.cy+b.fy*point.y/predicted;
         const int rows=other==4 ? surface::rearRows : height;
         if (!(bx>=0 && bx<width-1 && by>=0 && by<rows-1)) continue;
         const int j=other*pixels+int(by)*width+int(bx);
@@ -229,5 +235,91 @@ __global__ void apply(const Match* matches,float* depth,const unsigned char* rgb
         const float value=output[k]+clipped(factor*shift[k],12.f);
         output[k]=static_cast<unsigned char>(__float2uint_rn(fminf(255.f,fmaxf(0.f,value))));
     }
+}
+
+// A sees the background. Look for an occluding edge in B and require an
+// independently verified round trip on the exposed side of that edge.
+__device__ inline bool behindEdge(int i,const LiveInput& input,const Gaussian* scene,
+                                  const Match* matches,const unsigned char* mask,float scale) {
+    const auto& g=scene[i];
+    if (!(g.opacity>0) || mask[i]) return false;
+    const int c=i/pixels, u=i%width, v=i%pixels/width;
+    const auto& a=input.cameras[c];
+    const int rows=c==4 ? surface::rearRows : height;
+    if (!u || u==width-1 || !v || v>=rows-1) return false;
+    const float* d=input.depth+i;
+    if (!continuous(*d,d[-1]) || !continuous(*d,d[1]) ||
+        !continuous(*d,d[-width]) || !continuous(*d,d[width])) return false;
+    for (int side=0;side<2;++side) {
+        const int other=neighbours[c][side];
+        const auto& b=input.cameras[other];
+        if (!(fabsf(a.seconds-b.seconds)<.100f)) continue;
+        const float* s=b.pose;
+        const auto p=cameraAxes(s,g.x+1.38f-s[3],g.y-s[7],g.z-s[11]);
+        if (!(p.z>1 && p.z<65)) continue;
+        const float x=b.cx+b.fx*p.x/p.z, y=b.cy+b.fy*p.y/p.z;
+        const int bottom=other==4 ? surface::rearRows : height;
+        if (!(x>=0 && x<width-1 && y>=0 && y<bottom-1)) continue;
+        const int j=other*pixels+int(y+.5f)*width+int(x+.5f);
+        const float target=input.depth[j]*scale;
+        if (!(target>1 && scene[j].opacity>0) || mask[j]) continue;
+        const bool hidden=target<.87f*p.z;
+        if (!hidden && !(matches[i].weight>0 && matches[i].camera==other &&
+                         continuous(p.z,target))) continue;
+
+        // Intersect A's ray with the foreground depth in B. The segment
+        // towards that pixel is the strip that parallax could have exposed.
+        const float* r=a.pose;
+        const auto base=cameraAxes(s,r[3]-s[3],r[7]-s[7],r[11]-s[11]);
+        if (!(target>base.z && p.z>base.z)) continue;
+        const float dx=b.fx*base.x-(x-b.cx)*base.z;
+        const float dy=b.fy*base.y-(y-b.cy)*base.z;
+        const float length=fmaxf(fabsf(dx),fabsf(dy));
+        if (!(length>0)) continue;
+        const float factor=length/(p.z-base.z);
+        const float span=factor*(p.z-target)/target;
+        if (hidden && span<1.f) continue;
+        // From a hidden sample search towards the exposed side, allowing
+        // two pixels for the matcher's stencil. From a directly matched
+        // sample search the opposite way for a nearby foreground step.
+        const float step=(hidden ? 1.f : -1.f)/length;
+        const float end=hidden ? fminf(10.f,span+2.f) : 4.f;
+        for (int k=1;k<=end;++k) {
+            const int bx=__float2int_rn(x+dx*k*step), by=__float2int_rn(y+dy*k*step);
+            if (bx<0 || bx>=width || by<0 || by>=bottom) break;
+            const int t=other*pixels+by*width+bx;
+            const float z=input.depth[t]*scale;
+            if (mask[t] || !(z>0 && z<=1.09f*p.z)) break;
+            if (!hidden) {
+                if (z<.87f*p.z && z>1 && z>base.z && scene[t].opacity>0 &&
+                    factor*(p.z-z)>=z) return true;
+                continue;
+            }
+            if (z<.91f*p.z) continue;
+            const auto& m=matches[t];
+            if (m.camera==c && m.weight>0 && scene[t].opacity>0 &&
+                surface::contrast(input.rgb+3*i,input.rgb+3*t)<=36) return true;
+        }
+    }
+    return false;
+}
+
+// Keep references only. Reuse the exact observation (including its current
+// transition pose) when gathering the background for a particular Orbit view.
+__global__ void backgroundTiles(const __grid_constant__ LiveInput input,const Gaussian* scene,
+                                const Match* matches,const unsigned char* mask,
+                                const SceneStats* stats,unsigned* tiles) {
+    static_assert(width%4==0 && height%4==0);
+    const unsigned lane=blockIdx.x*blockDim.x+threadIdx.x, tile=lane/16;
+    if (tile>=LiveCuda::cameraCount/16) return;
+    const int x=lane%4, y=(lane/4)%4;
+    const int i=(tile/(width/4)*4+y)*width+tile%(width/4)*4+x;
+    // Prefer the centre of the tile and break ties by source index.
+    const unsigned rank=abs(2*x-3)+abs(2*y-3);
+    unsigned best=behindEdge(i,input,scene,matches,mask,1+stats->scaleChange)
+                  ? rank*LiveCuda::cameraCount+i : 0xffffffffu;
+    for (int step=8;step;step/=2)
+        best=min(best,__shfl_xor_sync(0xffffffffu,best,step,16));
+    if (lane%16==0) tiles[tile]=best==0xffffffffu ? best : best%LiveCuda::cameraCount;
 }
 } // namespace ndv::overlap

@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "vehicle_shadow.glsl"
 layout(location=0) in vec3 world;
 layout(location=1) flat in int material;
 layout(location=2) in float distanceToEye;
@@ -26,12 +28,7 @@ void main() {
         // Reference rings at 3 and 5 metres.
         float ring = length(p);
         col = mix(col,cyan,.38*max(line(ring-3.,.018),line(ring-5.,.018)));
-        // Soft analytic contact shadows in the same vehicle-centred space as the mesh.
-        vec2 q = max(abs(p - vec2(.15,-.12))-vec2(1.8,.57),0.);
-        float body = 1.-smoothstep(.12,.84,length(q));
-        vec2 wheel = (abs(p)-vec2(1.38,.82))/vec2(.45,.24);
-        float tire = 1.-smoothstep(.15,1.,length(wheel));
-        col *= (1.-.84*body)*(1.-.93*tire);
+        col *= roadLight(p);
     } else {
         col = vec3(.25,.34,.45)*(material < 3 ? .8 : .55);
         if (world.z > (world.y > 0 ? .95 : .6)) col = world.y > 0 ? amber : cyan;

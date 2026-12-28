@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "vehicle_shadow.glsl"
 layout(push_constant) uniform View {
     vec4 eye, right, down, forward, projection;
     vec4 viewport;
@@ -13,7 +15,9 @@ struct Gaussian {
     vec4 colorSeconds;
 };
 layout(std430,set=0,binding=0) readonly buffer Scene { Gaussian splats[]; };
+#ifndef NDV_ORDERED
 layout(location=0) in uint index;
+#endif
 layout(location=0) out vec2 offsetSigma;
 layout(location=1) flat out vec4 tint;
 
@@ -22,6 +26,10 @@ vec3 rotate(vec4 q, vec3 v) {
 }
 
 void main() {
+#ifdef NDV_ORDERED
+    // CUDA already gathered the visible prefix in draw order.
+    uint index = uint(gl_InstanceIndex);
+#endif
     Gaussian g = splats[index & 0x7fffffffu];
     vec3 p = g.centerOpacity.xyz - cam.eye.xyz;
     float z = dot(p,cam.forward.xyz);
@@ -56,10 +64,7 @@ void main() {
     vec2 heading = cam.vehicle.zw;
     if (dot(heading,heading) > .5 && abs(g.centerOpacity.z) < .25) {
         vec2 d = g.centerOpacity.xy - cam.vehicle.xy;
-        vec2 local = abs(vec2(dot(d,heading),dot(d,vec2(-heading.y,heading.x))));
-        float edge = length(max(local-vec2(1.92,.64),vec2(0.)));
-        float body = 1.-smoothstep(.04,.72,edge);
-        float tire = 1.-smoothstep(.06,.32,distance(local,vec2(1.38,.84)));
-        tint.rgb *= 1.-max(.72*body,.92*tire)*(1.-smoothstep(.07,.25,abs(g.centerOpacity.z)));
+        vec2 local = vec2(dot(d,heading),dot(d,vec2(-heading.y,heading.x)));
+        tint.rgb *= mix(roadLight(local),1.,smoothstep(.07,.25,abs(g.centerOpacity.z)));
     }
 }

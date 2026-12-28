@@ -11,6 +11,7 @@ struct LiveTiming {
         return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
     }
     double gap{}, pacing{}, fence{}, acquire{}, poll{}, cudaHost{}, submit{}, present{}, previousGpu{}, signal{};
+    double reuseHost{};
     float generate{}, handoff{}, sort{};
     unsigned source{};
 };

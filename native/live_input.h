@@ -56,6 +56,10 @@ struct LiveSource {
     bool rotate = false;
     bool transition = true;
     bool groundFill = false;
+    bool edgeFill = true;
+    bool motionShape = true;
+    bool stabilizeBackground = true;
+    bool refineDistance = true;
     unsigned captureIndex = 0;
     decltype(LiveCallbacks::capture) capture = nullptr;
 };

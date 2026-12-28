@@ -30,11 +30,21 @@ endif()
 foreach(stage IN LISTS shaders)
     set(shader "${CMAKE_CURRENT_SOURCE_DIR}/native/${stage}")
     set(output "${CMAKE_CURRENT_BINARY_DIR}/${stage}.inc")
+    set(includes)
+    if(stage STREQUAL "gaussian.vert" OR stage STREQUAL "orbit.frag")
+        set(includes "${CMAKE_CURRENT_SOURCE_DIR}/native/vehicle_shadow.glsl")
+    endif()
     add_custom_command(OUTPUT "${output}"
         COMMAND "${Vulkan_GLSLC_EXECUTABLE}" --target-env=vulkan1.0 -mfmt=c "${shader}" -o "${output}"
-        DEPENDS "${shader}" VERBATIM)
+        DEPENDS "${shader}" ${includes} VERBATIM)
     target_sources(ndv_core PRIVATE "${output}")
 endforeach()
+set(ordered_shader "${CMAKE_CURRENT_BINARY_DIR}/gaussian.ordered.inc")
+add_custom_command(OUTPUT "${ordered_shader}"
+    COMMAND "${Vulkan_GLSLC_EXECUTABLE}" --target-env=vulkan1.0 -DNDV_ORDERED -mfmt=c
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/gaussian.vert" -o "${ordered_shader}"
+    DEPENDS native/gaussian.vert native/vehicle_shadow.glsl VERBATIM)
+target_sources(ndv_core PRIVATE "${ordered_shader}")
 target_compile_features(ndv_core PUBLIC cxx_std_17)
 target_link_libraries(ndv_core PUBLIC Vulkan::Vulkan)
 add_executable(ndv_init native/main.cpp)
@@ -108,11 +118,17 @@ if(NDV_CUDA_INTEROP)
         endforeach()
     endif()
     if(NDV_DEPTH_TRT)
-        add_custom_target(ndv_engine
-            COMMAND "${TRT_EXEC}" "--onnx=${depth_dir}/da3-small.onnx"
-                "--saveEngine=${depth_dir}/da3-small.engine" --skipInference
-            VERBATIM)
-        add_dependencies(ndv_engine ndv_onnx ndv_depth_trt)
+        # Keep both plans available. TensorRT 10 may select FP16 kernels
+        # internally while the four DA3 bindings stay linear FP32.
+        function(ndv_add_engine target filename)
+            add_custom_target(${target}
+                COMMAND "${TRT_EXEC}" "--onnx=${depth_dir}/da3-small.onnx"
+                    "--saveEngine=${depth_dir}/${filename}" --skipInference ${ARGN}
+                VERBATIM)
+            add_dependencies(${target} ndv_onnx ndv_depth_trt)
+        endfunction()
+        ndv_add_engine(ndv_engine da3-small.engine)
+        ndv_add_engine(ndv_engine_fp16 da3-small-fp16.engine --fp16)
     endif()
     if(NDV_DEPTH_TRT OR EXISTS "${ndv_python}")
         set(ndv_demo_default ON)

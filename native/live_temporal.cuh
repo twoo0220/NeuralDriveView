@@ -23,11 +23,11 @@ __device__ inline float difference(float a,float b) {
     return fabsf(sqrtf(a)-sqrtf(b));
 }
 
-// Return a pixel in the previous exposure of this camera and the signed
-// residual along its optical axis. Both points are in the old axle frame.
-__device__ inline int project(float3 point,const float* t,const LiveCamera& cam,
-                              const Gaussian* previous,int c,float& d,float& residual,float3& delta) {
-    float3 p=applyRotation(t,point);
+// Project without requiring a static surface at the destination. A moving
+// feature may only be visible after applying its measured displacement.
+__device__ inline int projectPixel(float3 point,const float* t,const LiveCamera& cam,
+                                   int c,float& d,float3& p) {
+    p=applyRotation(t,point);
     p.x+=t[3]; p.y+=t[7]; p.z+=t[11];
     // Camera pose is relative to the rear axle.
     const float* r=cam.pose;
@@ -37,10 +37,19 @@ __device__ inline int project(float3 point,const float* t,const LiveCamera& cam,
     const float u=cam.cx+cam.fx*(r[0]*x+r[4]*y+r[8]*z)/d;
     const float v=cam.cy+cam.fy*(r[1]*x+r[5]*y+r[9]*z)/d;
     if (!(u>=0 && u<width-1 && v>=0 && v<height-1)) return -1;
-    const int j=c*pixels+int(v+.5f)*width+int(u+.5f);
+    return c*pixels+int(v+.5f)*width+int(u+.5f);
+}
+
+// Signed residual along the optical axis, in the previous axle frame.
+__device__ inline int project(float3 point,const float* t,const LiveCamera& cam,
+                              const Gaussian* previous,int c,float& d,float& residual,float3& delta) {
+    float3 p;
+    const int j=projectPixel(point,t,cam,c,d,p);
+    if (j<0) return -1;
     const auto& old=previous[j];
     if (!(old.opacity>0)) return -1;
     delta={old.x-p.x,old.y-p.y,old.z-p.z};
+    const float* r=cam.pose;
     residual=r[2]*delta.x+r[6]*delta.y+r[10]*delta.z;
     return j;
 }

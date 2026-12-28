@@ -1,5 +1,6 @@
 #include "live_cuda.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -43,6 +44,23 @@ int main() try {
     gpu.generate(input);
     LiveView view{{0,0,0,0},{1,0,0,0},{0,1,0,0},{0,0,1,0},{1,1,.1f,100.f}};
     std::vector<Gaussian> scene(n);
+    // Change the visible prefix without waiting for the previous gather
+    // on the host. The same stream serializes writes to the output buffer.
+    auto clipped=view;
+    for (int cycle=0;cycle<4;++cycle) {
+        for (float farPlane : {100.f,3.f,6.5f}) {
+            clipped.projection[3]=farPlane;
+            const unsigned expected=farPlane>9 ? n-11*336 : farPlane<4 ? 0 : 3*pixels;
+            const unsigned visible=gpu.orderForVulkan(clipped,output.data,false,-1.f);
+            if (visible!=expected || gpu.statistics().visible!=expected)
+                throw std::runtime_error("Stale asynchronous draw count");
+        }
+    }
+    check(cudaMemcpyAsync(scene.data(),output.data,3*pixels*sizeof(Gaussian),
+                          cudaMemcpyDeviceToHost,gpu.stream));
+    check(cudaStreamSynchronize(gpu.stream));
+    if (scene.front().z!=6 || scene[3*pixels-1].z!=4)
+        throw std::runtime_error("Incorrect asynchronous draw prefix");
     for (int pass=0;pass<2;++pass) {
         if (pass) {
             // Keep the full width of the farthest plane in the reverse view.
@@ -148,13 +166,13 @@ int main() try {
             colors[3*i+1]=0;
         }
     };
-    auto update=[&](float seconds,bool reset=false) {
+    auto update=[&](float seconds,bool reset=false,bool shape=true) {
         input.previousIndex=reset ? 0 : input.index;
         ++input.index;
         input.cameras[1].seconds=seconds;
         check(cudaMemcpyAsync(depth.data,distances.data(),n*sizeof(float),cudaMemcpyHostToDevice,gpu.stream));
         check(cudaMemcpyAsync(rgb.data,colors.data(),3*n,cudaMemcpyHostToDevice,gpu.stream));
-        gpu.generate(input);
+        gpu.generate(input,false,true,shape);
         const auto size=gpu.order(view,output.data);
         if (size!=pixels) throw std::runtime_error("Temporal fusion changed the sample count");
         check(cudaMemcpy(scene.data(),output.data,size*sizeof(Gaussian),cudaMemcpyDeviceToHost));
@@ -251,6 +269,19 @@ int main() try {
     });
     if (axle==scene.begin()+size || !axle->valid() || std::abs(axle->qz-std::sin(.0075f))>1.e-5f)
         throw std::runtime_error("Wrong transition pose or Gaussian rotation");
+    // Reuse the sorting workspace for a different view and animation time.
+    // Replaying the original pose must still produce the entire same prefix.
+    const auto rotated=std::vector<Gaussian>(scene.begin(),scene.begin()+size);
+    auto reverse=view;
+    reverse.eye[2]=15;
+    reverse.forward[2]=-1;
+    reverse.right[0]=-1;
+    gpu.order(reverse,output.data,false,.025f);
+    if (gpu.order(view,output.data,false,0.f)!=size)
+        throw std::runtime_error("Orbit workspace reuse changed visibility");
+    check(cudaMemcpy(scene.data(),output.data,size*sizeof(Gaussian),cudaMemcpyDeviceToHost));
+    if (std::memcmp(rotated.data(),scene.data(),size*sizeof(Gaussian)))
+        throw std::runtime_error("Orbit workspace reuse changed transition samples");
     input.toPrevious[0]=input.toPrevious[5]=1;
     input.toPrevious[1]=input.toPrevious[4]=0;
     input.toPrevious[3]=10;
@@ -261,6 +292,53 @@ int main() try {
         LiveTransition::between(-.1f,input.toPrevious).duration ||
         LiveTransition::between(.04f,input.toPrevious).sample(.031f).weight)
         throw std::runtime_error("Unexpected input gap or transition duration");
+    // At 10 m/s a 100 ms input step should advance by 25 cm initially,
+    // and by another 25 cm at each of the next three 25 ms intervals.
+    input.toPrevious[3]=1;
+    const auto travel=LiveTransition::between(.10f,input.toPrevious);
+    for (int k=0;k<=3;++k)
+        if (std::abs(travel.sample(k*.025f).x-(3-k)*.25f)>1.e-5f)
+            throw std::runtime_error("Uneven translation across a driving update");
+    input.toPrevious[3]=0;
+    // The previous normal-only filter cannot follow a 6% coherent depth
+    // oscillation. Check convergence, new evidence and explicit opt-out.
+    auto wobble=[&](bool stabilize) {
+        gpu.stabilizeBackground=stabilize;
+        plane(6,100);
+        update(20,true);
+        float error=0;
+        for (int k=1;k<=8;++k) {
+            plane(k%2 ? 6.36f : 5.64f,100);
+            const auto g=update(20+.1f*k);
+            if (!g.valid()) throw std::runtime_error("Invalid stabilized surface");
+            error+=std::abs(g.z-6);
+        }
+        return error/8;
+    };
+    const float baselineError=wobble(false), stableError=wobble(true);
+    if (baselineError<.35f || stableError>.25f*baselineError)
+        throw std::runtime_error("Static depth oscillation did not converge");
+    std::cout << "Stationary depth MAE: " << baselineError << " -> " << stableError << " m\n";
+    plane(5,255);
+    if (update(20.9f).z!=5) throw std::runtime_error("New occluder borrowed a static depth");
+    plane(6,100);
+    update(21,true);
+    plane(6.36f,100);
+    input.toPrevious[3]=.25f;
+    input.toPrevious[0]=input.toPrevious[5]=std::cos(.02f);
+    input.toPrevious[4]=std::sin(.02f);
+    input.toPrevious[1]=-input.toPrevious[4];
+    const auto turning=update(21.1f);
+    if (!(turning.z>6 && turning.z<6.18f))
+        throw std::runtime_error("Static depth not stabilized during translation and rotation");
+    input.toPrevious[0]=input.toPrevious[5]=1;
+    input.toPrevious[1]=input.toPrevious[4]=input.toPrevious[3]=0;
+    plane(6,100);
+    if (update(21.1f).z!=6) throw std::runtime_error("Duplicate exposure reused depth");
+    plane(6.36f,100);
+    if (update(21.5f).z!=6.36f) throw std::runtime_error("Stabilization crossed an input gap");
+    plane(6,100);
+    if (update(21.6f,true).z!=6) throw std::runtime_error("Stabilization crossed scenes");
     // A textured patch crosses a constant-depth plane at 8 px/exposure.
     // Its smooth stripe can pass the original per-pixel fusion checks.
     auto patch=[&](int shift,unsigned char stripe) {
@@ -340,6 +418,74 @@ int main() try {
         update(13.5f+.1f*step,!step);
     }
     if (gpu.statistics().candidates) throw std::runtime_error("Ambiguous pattern tracked");
+    // A broad body and a narrow upright patch approach the camera and move
+    // laterally. Inject a local depth spike without changing the RGB texture.
+    auto body=[&](int offset,int halfWidth,float depthValue) {
+        plane(8,30);
+        for (int y=72;y<124;++y)
+            for (int x=168-halfWidth;x<168+halfWidth;++x) {
+                const int i=pixels+336*y+x+offset;
+                unsigned h=unsigned(336*y+x)*2654435761u;
+                h=(h^(h>>16))*2246822519u;
+                colors[3*i]=120;
+                colors[3*i+1]=static_cast<unsigned char>(h>>24);
+                distances[i]=depthValue;
+            }
+    };
+    for (int speed : {2,8}) {
+        const int halfWidth=speed==2 ? 8 : 40;
+        auto sequence=[&](bool shape,float spike,float slope=0.f) {
+            body(-2*speed,halfWidth,4.2f);
+            update(14,true,shape);
+            body(-speed,halfWidth,4.1f);
+            update(14.1f,false,shape);
+            body(0,halfWidth,4);
+            if (slope) {
+                for (int dy=-3;dy<=3;++dy)
+                    for (int dx=-3;dx<=3;++dx) distances[center+336*dy+dx]+=slope*dx;
+            }
+            distances[center]+=spike;
+            return update(14.2f,false,shape);
+        };
+        const auto rigid=sequence(true,0);
+        if (!gpu.statistics().tracked || std::abs(rigid.z-4)>1.e-5f)
+            throw std::runtime_error("Rigid motion mistaken for local deformation");
+        const auto noisy=sequence(false,.06f);
+        if (gpu.statistics().shaped || noisy.z<=4)
+            throw std::runtime_error("Motion shape switch ignored");
+        const auto corrected=sequence(true,.06f);
+        if (!gpu.statistics().shaped || !(4<corrected.z && corrected.z<noisy.z) ||
+            corrected.r!=noisy.r || corrected.g!=noisy.g || corrected.b!=noisy.b ||
+            noisy.z-corrected.z>1.5f*noisy.sy+1.e-5f)
+            throw std::runtime_error("Moving surface depth, colour or displacement bound");
+        std::cout << "local depth error (" << speed << " px): " << noisy.z-4
+                  << " -> " << corrected.z-4 << " m\n";
+        const auto layered=sequence(true,1.f);
+        if (layered.z!=5.f) throw std::runtime_error("Shape correction crossed a depth edge");
+        const auto stretched=sequence(false,0,.025f);
+        const auto limited=sequence(true,0,.025f);
+        if (!(limited.sx<stretched.sx && limited.sx>=limited.sy && limited.sy==stretched.sy))
+            throw std::runtime_error("Sudden motion stretch not limited along the major axis");
+        body(speed,halfWidth,4);
+        if (update(14.3f,true).z!=4 || gpu.statistics().shaped || gpu.statistics().recovered)
+            throw std::runtime_error("Motion shape history survived a reset");
+    }
+    // Only one textured 7x7 patch remains visible. One independently
+    // measured step may protect it, but a lone patch cannot keep a track.
+    for (int step=0;step<5;++step) {
+        body(8*step,40,4);
+        if (step>=3) {
+            for (int y=72;y<124;++y) for (int x=128;x<208;++x)
+                if (std::abs(x-148)>3 || std::abs(y-100)>3)
+                    colors[3*(pixels+336*y+x+8*step)+1]=0;
+        }
+        update(15+.1f*step,step==0);
+        const auto& stats=gpu.statistics();
+        if (step==3 && (stats.recovered!=1 || stats.shaped))
+            throw std::runtime_error("Isolated motion measurement lost or applied to geometry");
+        if (step==4 && (stats.recovered || stats.tracked))
+            throw std::runtime_error("Isolated motion continued without support");
+    }
     // A depth ramp at a silhouette should follow the matching surface
     // without inventing a boundary when both sides have identical colour.
     plane(6,100);
@@ -413,6 +559,54 @@ int main() try {
             back.sx<2*back.sy || back.sz>.46f*back.sy)
             throw std::runtime_error("Background axes did not follow depth boundary");
     }
+    // A slanted wall has affine inverse depth. Suppress ripples while
+    // preserving the slope and the silhouette of a thin foreground pole.
+    auto wallError=[&](bool enabled,float amplitude) {
+        gpu.refineDistance=enabled;
+        plane(24,100);
+        for (int j=0;j<int(pixels);++j) {
+            const int u=j%336-168,v=j/336-98;
+            distances[pixels+j]=24.f/(1+.001f*u+.0005f*v+
+                amplitude*std::cos(.35f*u)*std::cos(.35f*v));
+        }
+        update(12,true);
+        double error=0;
+        int samples=0;
+        for (unsigned j=0;j<pixels;++j) {
+            const auto& g=scene[j];
+            const float u=336*g.x/g.z,v=336*g.y/g.z;
+            if (std::abs(u)>120 || std::abs(v)>72) continue;
+            error+=std::abs(g.z-24.f/(1+.001f*u+.0005f*v));
+            ++samples;
+        }
+        if (samples<33000) throw std::runtime_error("Insufficient wall coverage");
+        return error/samples;
+    };
+    const double rawWall=wallError(false,.025f), corrected=wallError(true,.025f);
+    const double slant=wallError(true,0);
+    std::cout<<"Wall MAE (m) "<<rawWall<<" -> "<<corrected<<", clean plane "<<slant<<'\n';
+    if (!(corrected<.7*rawWall && slant<.001))
+        throw std::runtime_error("Distant wall ripple or slope incorrect");
+    plane(27,100);
+    for (int v=0;v<196;++v) distances[pixels+v*336+168]=24;
+    if (std::abs(update(12,true).z-24)>.001f)
+        throw std::runtime_error("Thin foreground merged with distant wall");
+    for (int j=0;j<int(pixels);++j)
+        distances[pixels+j]=24.f/(1.f-.014f*std::clamp(j%336-168,-20,20));
+    const auto wall=update(12,true);
+    auto sideWall=[&](bool enabled)->Gaussian {
+        gpu.refineDistance=enabled;
+        const LiveView side{{-10,0,wall.z,0},{0,1,0,0},{0,0,1,0},{1,0,0,0},{1,1,.1f,100}};
+        const auto size=gpu.order(side,output.data);
+        check(cudaMemcpy(scene.data(),output.data,size*sizeof(Gaussian),cudaMemcpyDeviceToHost));
+        for (unsigned j=0;j<size;++j)
+            if (scene[j].x==0 && scene[j].y==0) return scene[j];
+        throw std::runtime_error("Distant wall centre missing");
+    };
+    const auto full=sideWall(false), limited=sideWall(true);
+    if (!(limited.sx<full.sx && limited.sx>=1.5f*limited.sy && limited.sx<=.145f &&
+          limited.sy==full.sy && limited.z==full.z))
+        throw std::runtime_error("Distant Orbit stretch limit incorrect");
     // A single moving surface cannot set the common scale. Four or more
     // cameras must agree. The raw depth tensor must remain unchanged.
     std::fill(colors.begin(),colors.end(),100);
@@ -646,7 +840,53 @@ int main() try {
     std::vector<unsigned char> sourceColours(3*n);
     check(cudaMemcpy(sourceColours.data(),rgb.data,3*n,cudaMemcpyDeviceToHost));
     if (sourceColours!=colors) throw std::runtime_error("Alignment modified captured RGB");
-    std::cout << "PASS: live geometry, silhouettes, Orbit axes, surfaces, overlaps, ground, motion, fusion and transitions\n";
+    // In B the far plane is hidden from column 16 onwards. A is half a
+    // metre to the left, exposing a strip behind the near plane in B.
+    view.projection[0]=.75f; // Include both full images at all tested baselines.
+    auto edge=[&](bool enabled,float offset,float skew,int b=1,float farZ=10.f,int colour=100) {
+        std::fill(distances.begin(),distances.end(),0.f);
+        std::fill(colors.begin(),colors.end(),100);
+        input.previousIndex=0;
+        ++input.index;
+        input.cameras[0]={{1,0,0,1.38f,0,1,0,0,0,0,1,0},240,240,308,98,0};
+        input.cameras[b]={{1,0,0,1.38f+offset,0,1,0,0,0,0,1,0},240,240,28,98,skew};
+        std::fill_n(distances.begin(),pixels,10.f);
+        for (unsigned j=b*pixels;j<(b+1)*pixels;++j) {
+            distances[j]=j%336<16 ? farZ : 5.f;
+            std::fill_n(colors.begin()+3*j,3,j%336<16 ? colour : 180);
+        }
+        check(cudaMemcpyAsync(depth.data,distances.data(),n*sizeof(float),cudaMemcpyHostToDevice,gpu.stream));
+        check(cudaMemcpyAsync(rgb.data,colors.data(),3*n,cudaMemcpyHostToDevice,gpu.stream));
+        gpu.generate(input,false,enabled);
+        const auto size=gpu.order(view,output.data);
+        scene.resize(size);
+        check(cudaMemcpy(scene.data(),output.data,size*sizeof(Gaussian),cudaMemcpyDeviceToHost));
+        return size;
+    };
+    const auto original=edge(false,.5f,.01f);
+    const auto measured=scene;
+    const auto filled=edge(true,.5f,.01f);
+    if (filled<=original || filled>original+LiveCuda::backgroundSlots ||
+        std::memcmp(scene.data()+filled-original,measured.data(),original*sizeof(Gaussian)))
+        throw std::runtime_error("Missing background or changed original observations");
+    bool exposed=false,hidden=false;
+    for (unsigned i=0;i<filled-original;++i) {
+        const auto& g=scene[i];
+        const float bx=28+240*(g.x-.5f)/g.z;
+        if (bx<15.5f) exposed=true;
+        else hidden=true;
+        if (!g.valid() || g.z!=10 || g.seconds!=0 || bx<11.5f || bx>26 ||
+            g.r!=baseline.first.r || g.opacity>=.96f || g.sy<=.85f*10/240)
+            throw std::runtime_error("Background did not come from the exposed strip");
+    }
+    if (!exposed || !hidden) throw std::runtime_error("Missing one side of the background strip");
+    if (edge(true,.5f,.10f)!=original) throw std::runtime_error("Edge fill accepted stale image");
+    if (edge(true,0,.01f)!=original) throw std::runtime_error("Edge fill without parallax");
+    if (edge(true,-.5f,.01f)!=original) throw std::runtime_error("Edge fill reversed parallax");
+    if (edge(true,.5f,.01f,5)!=original) throw std::runtime_error("Edge fill used unrelated camera");
+    if (edge(true,.5f,.01f,1,14.f)!=original) throw std::runtime_error("Edge fill crossed depth step");
+    if (edge(true,.5f,.01f,1,10.f,245)!=original) throw std::runtime_error("Edge fill ignored colour");
+    std::cout << "PASS: live geometry, silhouettes, Orbit axes, surfaces, overlaps, edge fill, ground, motion, fusion and transitions\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

@@ -7,25 +7,29 @@
 namespace ndv {
 struct LiveView { float eye[4], right[4], down[4], forward[4], projection[4]; };
 struct TemporalLink;
-namespace motion { struct Flow; struct Track; }
+namespace motion { struct Track; }
 namespace road {
 struct Cell;
 // Planar transform from the current axle frame to the first continuous one.
 struct Anchor { float c=1,s=0,x=0,y=0; };
 }
-namespace overlap { struct Match; struct Balance; }
+namespace overlap { struct Balance; }
 struct CameraRig { LiveCamera cameras[6]; };
 struct SceneStats {
     unsigned visible, fused, adjusted;
     float scaleChange;
     unsigned candidates, tracked, longest, excluded;
+    unsigned recovered, shaped;
 };
 
 class LiveCuda {
 public:
     static constexpr unsigned cameraCount = 6*336*196;
     static constexpr unsigned roadSide = 336;
-    static constexpr unsigned capacity = cameraCount+roadSide*roadSide;
+    static constexpr unsigned sceneCapacity = cameraCount+roadSide*roadSide;
+    // One optional background reference per 4x4 source tile, padded to a warp.
+    static constexpr unsigned backgroundSlots = (cameraCount/16+31)/32*32;
+    static constexpr unsigned capacity = sceneCapacity+backgroundSlots;
     explicit LiveCuda(bool profile=false);
     ~LiveCuda();
     LiveCuda(const LiveCuda&) = delete;
@@ -33,11 +37,16 @@ public:
 
     cudaStream_t stream{};
     cudaEvent_t start{}, generated{}, ordering{}, ordered{}, waiting{}, acquired{};
-    void generate(const LiveInput& input, bool groundFill=false);
+    void generate(const LiveInput& input, bool groundFill=false, bool edgeFill=true, bool motionShape=true);
     // Complete the ordered prefix before returning to the display thread.
     // A negative elapsed time requests the exact latest observation.
     unsigned order(const LiveView& view, Gaussian* out, bool showMotion=false, float elapsed=-1.f);
+    // Only the count and statistics are ready on return. Submit the external
+    // semaphore signal on this stream before Vulkan uses the ordered prefix.
+    unsigned orderForVulkan(const LiveView& view, Gaussian* out, bool showMotion, float elapsed);
     bool inTransition() const { return interpolating; }
+    bool stabilizeBackground=true;
+    bool refineDistance=true;
     const SceneStats& statistics() const { return stats; }
     unsigned fused() const { return stats.fused; }
     unsigned adjusted() const { return stats.adjusted; }
@@ -45,30 +54,27 @@ public:
 private:
     Gaussian* scene{};
     Gaussian* previous{};
-    Gaussian* display{};
+    Gaussian* ground{};
     LiveTransition transition{};
     bool interpolating=false;
     TemporalLink* links{};
     unsigned char *streak{}, *priorStreak{};
     unsigned char *luma{}, *priorLuma{}, *mask{}, *priorMask{};
-    motion::Flow* flows{};
     motion::Track *tracks{}, *priorTracks{};
     CameraRig rig{};
     unsigned lastIndex{};
     SceneStats stats{}, *counters{};
+    SceneStats* readback{};
+    cudaEvent_t countReady{};
     unsigned active = cameraCount;
-    float* scaleVotes{};
-    float* roadScales{};
+    unsigned *background{};
+    bool useBackground=false;
     road::Cell* floorCells{};
     road::Anchor floorAnchor{};
     bool floorReady=false;
     unsigned floorSlot=0;
-    float *surfaceDepth{}, *bands{}, *cameraScales{};
-    overlap::Match* overlapMatches{};
     overlap::Balance* edgeBalance{};
-    unsigned char* alignedRgb{};
-    unsigned *keys{}, *sortedKeys{}, *ids{}, *sortedIds{};
-    void* scratch{};
+    void* workspace{};
     size_t bytes{};
     void reset() noexcept;
 };

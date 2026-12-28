@@ -37,39 +37,47 @@ struct Scratch {
 };
 static_assert(offsetof(Scratch,pose)%256==0 && offsetof(Scratch,centers)%256==0);
 
+// Keep transfers on the inference stream asynchronous even while the
+// rendering thread submits CUDA/Vulkan external semaphore operations.
+struct HostScratch {
+    float poses[views*9], centers[views*3];
+    int invalid;
+};
+
 class Pipeline {
     int device;
     std::unique_ptr<IDepthEstimator> model;
     Scratch* scratch=nullptr;
+    HostScratch* host=nullptr;
 public:
     Pipeline(const wchar_t* path,int ordinal) : device(ordinal) {
         check(cudaSetDevice(device));
         model=load(path,device);
         check(cudaMalloc(&scratch,sizeof(Scratch)));
+        try { check(cudaMallocHost(&host,sizeof(HostScratch))); }
+        catch (...) { cudaFree(scratch); throw; }
     }
-    ~Pipeline() { cudaFree(scratch); }
+    ~Pipeline() { cudaFreeHost(host); cudaFree(scratch); }
     float run(const unsigned char* rgb,const float* extrinsics,const float* intrinsics,
               float* depth,cudaStream_t stream) {
         if (!rgb || !extrinsics || !intrinsics || !depth || !stream)
             throw std::invalid_argument("Missing depth input, output or CUDA stream");
         check(cudaSetDevice(device));
-        float poses[views*9], centers[views*3];
-        const auto world=encode(extrinsics,intrinsics,poses);
-        int invalid=0;
+        const auto world=encode(extrinsics,intrinsics,host->poses);
         try {
-            check(cudaMemcpyAsync(scratch->pose,poses,sizeof(poses),cudaMemcpyHostToDevice,stream));
+            check(cudaMemcpyAsync(scratch->pose,host->poses,sizeof(host->poses),cudaMemcpyHostToDevice,stream));
             normalize<<<(pixels+255)/256,256,0,stream>>>(rgb,scratch->image);
             check(cudaGetLastError());
             model->enqueue({scratch->image,scratch->pose,depth,scratch->centers},stream);
-            check(cudaMemcpyAsync(centers,scratch->centers,sizeof(centers),cudaMemcpyDeviceToHost,stream));
+            check(cudaMemcpyAsync(host->centers,scratch->centers,sizeof(host->centers),cudaMemcpyDeviceToHost,stream));
             check(cudaStreamSynchronize(stream));
-            const float scale=modelScale(world,centers);
+            const float scale=modelScale(world,host->centers);
             check(cudaMemsetAsync(&scratch->invalid,0,sizeof(int),stream));
             metric<<<(pixels+255)/256,256,0,stream>>>(depth,scale,&scratch->invalid);
             check(cudaGetLastError());
-            check(cudaMemcpyAsync(&invalid,&scratch->invalid,sizeof(int),cudaMemcpyDeviceToHost,stream));
+            check(cudaMemcpyAsync(&host->invalid,&scratch->invalid,sizeof(int),cudaMemcpyDeviceToHost,stream));
             check(cudaStreamSynchronize(stream));
-            if (invalid) throw std::runtime_error("Invalid DA3 metric depth");
+            if (host->invalid) throw std::runtime_error("Invalid DA3 metric depth");
             return scale;
         } catch (...) {
             // The caller may free the input and output tensors on failure.

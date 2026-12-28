@@ -10,6 +10,9 @@ namespace {
 constexpr uint32_t gaussianVertex[] =
 #include "gaussian.vert.inc"
 ;
+constexpr uint32_t orderedVertex[] =
+#include "gaussian.ordered.inc"
+;
 constexpr uint32_t gaussianFragment[] =
 #include "gaussian.frag.inc"
 ;
@@ -39,14 +42,23 @@ GaussianRenderer::GaussianRenderer(PhysicalDevice gpu, Device dev, Queue queue, 
     const DeviceSize bytes = data.size()*sizeof(Gaussian);
     upload(gpu,device,queue,family,data.data(),bytes,BufferUsageFlagBits::eStorageBuffer,
            PipelineStageFlagBits::eVertexShader,AccessFlagBits::eShaderRead,sceneMemory,sceneBuffer);
-    bindStorage(gpu,*sceneBuffer,data.size());
+    indices = device.createBufferUnique({{},data.size()*sizeof(uint32_t),BufferUsageFlagBits::eVertexBuffer});
+    indexMemory = allocate(gpu,device,device.getBufferMemoryRequirements(*indices),
+        MemoryPropertyFlagBits::eHostVisible | MemoryPropertyFlagBits::eHostCoherent);
+    device.bindBufferMemory(*indices,*indexMemory,0);
+    if (prefixCount) {
+        auto* dst = static_cast<uint32_t*>(device.mapMemory(*indexMemory,0,prefixCount*sizeof(uint32_t)));
+        std::iota(dst, dst+prefixCount, 0u);
+        device.unmapMemory(*indexMemory);
+    }
+    bindStorage(*sceneBuffer,data.size());
 }
 
 GaussianRenderer::GaussianRenderer(PhysicalDevice gpu, Device dev, Buffer ordered, uint32_t count)
     : device(dev), prefixCount(count), orderedCapacity(count) {
     if (!ordered || !count || count > gpu.getProperties().limits.maxStorageBufferRange/sizeof(Gaussian))
         throw std::invalid_argument("Invalid GPU Gaussian buffer");
-    bindStorage(gpu,ordered,count);
+    bindStorage(ordered,count);
 }
 
 void GaussianRenderer::setOrderedCount(uint32_t count) {
@@ -55,18 +67,7 @@ void GaussianRenderer::setOrderedCount(uint32_t count) {
     prefixCount = count;
 }
 
-void GaussianRenderer::bindStorage(PhysicalDevice gpu, Buffer records, size_t count) {
-    indices = device.createBufferUnique({{},count*sizeof(uint32_t),BufferUsageFlagBits::eVertexBuffer});
-    indexMemory = allocate(gpu,device,device.getBufferMemoryRequirements(*indices),
-        MemoryPropertyFlagBits::eHostVisible | MemoryPropertyFlagBits::eHostCoherent);
-    device.bindBufferMemory(*indices,*indexMemory,0);
-    // The static prefix is the historical road, or the entire GPU-ordered scene.
-    if (prefixCount) {
-        auto* dst = static_cast<uint32_t*>(device.mapMemory(*indexMemory,0,prefixCount*sizeof(uint32_t)));
-        std::iota(dst, dst+prefixCount, 0u);
-        device.unmapMemory(*indexMemory);
-    }
-
+void GaussianRenderer::bindStorage(Buffer records, size_t count) {
     const DescriptorSetLayoutBinding binding{0,DescriptorType::eStorageBuffer,1,ShaderStageFlagBits::eVertex};
     setLayout = device.createDescriptorSetLayoutUnique(DescriptorSetLayoutCreateInfo{}.setBindings(binding));
     const DescriptorPoolSize capacity{DescriptorType::eStorageBuffer,1};
@@ -86,11 +87,14 @@ UniquePipeline GaussianRenderer::pipeline(RenderPass pass, Extent2D size, bool l
     const VertexInputBindingDescription binding{0,sizeof(uint32_t),VertexInputRate::eInstance};
     const VertexInputAttributeDescription attr{0,0,Format::eR32Uint,0};
     PipelineVertexInputStateCreateInfo input;
-    input.setVertexBindingDescriptions(binding).setVertexAttributeDescriptions(attr);
-    if (layer) return makePipeline(device,pass,*layout,size,gaussianVertex,layerFragment,input,
-                                   PrimitiveTopology::eTriangleStrip,Compositing::Premultiplied,true);
-    return makePipeline(device,pass,*layout,size,gaussianVertex,gaussianFragment,input,
-                        PrimitiveTopology::eTriangleStrip,Compositing::Premultiplied);
+    if (indices) input.setVertexBindingDescriptions(binding).setVertexAttributeDescriptions(attr);
+    auto build=[&](const auto& vertex) {
+        if (layer) return makePipeline(device,pass,*layout,size,vertex,layerFragment,input,
+                                       PrimitiveTopology::eTriangleStrip,Compositing::Premultiplied,true);
+        return makePipeline(device,pass,*layout,size,vertex,gaussianFragment,input,
+                            PrimitiveTopology::eTriangleStrip,Compositing::Premultiplied);
+    };
+    return indices ? build(gaussianVertex) : build(orderedVertex);
 }
 
 void GaussianRenderer::sortVisible() {
@@ -157,7 +161,7 @@ void GaussianRenderer::draw(CommandBuffer cmd, const Camera& camera, Extent2D si
     cmd.pushConstants(*layout,ShaderStageFlagBits::eVertex,0,sizeof(view),&view);
     cmd.bindDescriptorSets(PipelineBindPoint::eGraphics,*layout,0,set,{});
     const DeviceSize offset = 0;
-    cmd.bindVertexBuffers(0,*indices,offset);
+    if (indices) cmd.bindVertexBuffers(0,*indices,offset);
     cmd.draw(4,static_cast<uint32_t>(submittedCount()),0,0);
 }
 } // namespace ndv

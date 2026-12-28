@@ -458,9 +458,10 @@ void OrbitWindow::run(VkPhysicalDevice physical, VkDevice device, VkQueue queue,
             live->timing.gap=std::chrono::duration<double,std::milli>(stamp-previous).count();
             previous=stamp;
             live->timing.source=live->index;
-            samples.push_back(live->timing);
         }
-        if (live && !live->presented()) break;
+        const bool finished=live && !live->presented();
+        if (profile && live->index) samples.push_back(live->timing);
+        if (finished) break;
         ++interval;
         if (lastSource && lastSource != display->source) ++transitions;
         lastSource = display->source;
@@ -519,13 +520,13 @@ void OrbitWindow::run(VkPhysicalDevice physical, VkDevice device, VkQueue queue,
     }
     // Defer trace output so console I/O cannot inflate frame intervals.
     if (samples.size()>1) {
-        std::cout << "NDV,source,gap,pacing,fence,acquire,poll,cudaHost,generate,handoff,sort,submit,present,previousGpu,signal\n";
+        std::cout << "NDV,source,gap,pacing,fence,acquire,poll,cudaHost,generate,handoff,sort,submit,present,previousGpu,signal,reuseHost\n";
         for (size_t i=1;i<samples.size();++i) {
             const auto& s=samples[i];
             std::cout << "NDV," << s.source << ',' << s.gap << ',' << s.pacing << ',' << s.fence << ','
                       << s.acquire << ',' << s.poll << ',' << s.cudaHost << ',' << s.generate << ','
                       << s.handoff << ',' << s.sort << ',' << s.submit << ',' << s.present << ','
-                      << s.previousGpu << ',' << s.signal << '\n';
+                      << s.previousGpu << ',' << s.signal << ',' << s.reuseHost << '\n';
         }
         std::cout.flush();
     }
