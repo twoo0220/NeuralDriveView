@@ -1,9 +1,10 @@
 #pragma once
-#include "live_cuda.h"
-#include <cuda_runtime.h>
+#include "live_buffers.cuh"
 
 namespace ndv::road {
-constexpr int width=336, height=196, pixels=width*height;
+using grid::width;
+using grid::height;
+using grid::pixels;
 constexpr float pitch=.04f, radius=6.5f;
 constexpr unsigned side=LiveCuda::roadSide;
 

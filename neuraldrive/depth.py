@@ -29,23 +29,21 @@ def separate_sky(net, depth, sky):
 
 
 @torch.inference_mode()
-def predict(model, x, batch, dtype):
-    with torch.autocast("cuda", dtype=dtype):
-        heads = [raw_heads(model.model,chunk) for chunk in x.split(batch)]
-    depth,sky = (torch.cat(tensors) for tensors in zip(*heads))
+def predict(model, x):
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        depth, sky = raw_heads(model.model, x)
     return separate_sky(model.model,depth,sky).reshape(len(x), *x.shape[-2:]).float()
 
 
 def calibrate(data, frame, images, raw):
-    maps, results = {}, []
+    maps = {}
     for name, depth in zip(CHANNELS, raw):
         row = frame[name]
         k = np.asarray(data.calibration(row)["camera_intrinsic"])
         meters = to_meters(depth,k,images[name].shape)
         m = score(data, frame, name, meters)
         maps[name] = meters * m["metric_calibrated"]["scale"]
-        results.append(m)
-    return maps, results
+    return maps
 
 
 MODEL = Path("weights/da3metric-large")
@@ -96,7 +94,7 @@ def infer_metric_maps(data, model, index, images=None, *, sky_masks=None):
 
 
 def infer_maps(data, model, index, images=None):
-    """Legacy LiDAR-calibrated maps for the history and benchmark paths."""
+    """LiDAR-calibrated maps for fixed-view video generation."""
     maps = infer_metric_maps(data, model, index, images)
     frame = data.frames[index-1]
     return {name: meters * score(data, frame, name, meters)["metric_calibrated"]["scale"]

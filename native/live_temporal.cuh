@@ -1,19 +1,11 @@
 #pragma once
-#include "live_cuda.h"
-#include <cuda_runtime.h>
+#include "live_buffers.cuh"
 
 namespace ndv {
-struct TemporalLink {
-    int prior; // -1 unavailable, -2 strong change or occlusion
-    float offset, weight; // after fusion, offset holds the remaining display correction
-};
-
 namespace temporal {
-constexpr int width=336, height=196, pixels=width*height;
-
-__device__ inline float3 normal(const Gaussian& g) {
-    return {2*(g.qx*g.qz+g.qw*g.qy),2*(g.qy*g.qz-g.qw*g.qx),1-2*(g.qx*g.qx+g.qy*g.qy)};
-}
+using grid::width;
+using grid::height;
+using grid::pixels;
 
 __device__ inline float3 applyRotation(const float* r,float3 v) {
     return {r[0]*v.x+r[1]*v.y+r[2]*v.z,r[4]*v.x+r[5]*v.y+r[6]*v.z,r[8]*v.x+r[9]*v.y+r[10]*v.z};

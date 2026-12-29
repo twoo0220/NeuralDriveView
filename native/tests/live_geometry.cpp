@@ -1,5 +1,6 @@
 #include "live_cuda.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -303,7 +304,7 @@ int main() try {
     // The previous normal-only filter cannot follow a 6% coherent depth
     // oscillation. Check convergence, new evidence and explicit opt-out.
     auto wobble=[&](bool stabilize) {
-        gpu.stabilizeBackground=stabilize;
+        gpu.options.stabilizeBackground=stabilize;
         plane(6,100);
         update(20,true);
         float error=0;
@@ -559,15 +560,58 @@ int main() try {
             back.sx<2*back.sy || back.sz>.46f*back.sy)
             throw std::runtime_error("Background axes did not follow depth boundary");
     }
+    // A narrow depth recess splits a continuous panel in an oblique view.
+    // A real silhouette or a painted boundary must not be joined across it.
+    for (bool vertical : {false,true}) {
+        auto panel=[&](float offset,int halfWidth,bool contrast,float slope=0.f) {
+            plane(6,100);
+            for (int j=0;j<int(pixels);++j) {
+                const int u=vertical ? j/336-98 : j%336-168;
+                const bool inside=std::abs(u)<=halfWidth;
+                distances[pixels+j]=6.f/(1.f-slope*std::clamp(u,-12,12))+(inside ? offset : 0.f);
+                if (inside && contrast) colors[3*(pixels+j)]=190;
+            }
+            return update(12,true);
+        };
+        gpu.options.repairSurface=false;
+        const auto split=panel(.30f,1,false);
+        if (gpu.statistics().repaired || std::abs(split.z-6.30f)>.001f)
+            throw std::runtime_error("Unexpected correction with repair disabled");
+        gpu.options.repairSurface=true;
+        const auto repaired=panel(.30f,1,false);
+        std::cout<<"Panel depth (m): "<<split.z<<" -> "<<repaired.z<<'\n';
+        if (gpu.statistics().repaired!=3u*(vertical ? 336u : 196u) ||
+            std::abs(repaired.z-6.f)>.012f || split.r!=repaired.r ||
+            split.g!=repaired.g || split.b!=repaired.b)
+            throw std::runtime_error("Surface split at narrow depth recess");
+        float originalZ=0;
+        check(cudaMemcpy(&originalZ,depth.data+center,sizeof(float),cudaMemcpyDeviceToHost));
+        if (originalZ!=distances[center]) throw std::runtime_error("Repair mutated the input depth");
+        if (std::abs(panel(.30f,1,false,.006f).z-6.f)>.012f)
+            throw std::runtime_error("Slanted surface split at narrow recess");
+        if (std::abs(panel(.30f,0,false).z-6.f)>.012f)
+            throw std::runtime_error("Single-pixel depth recess left open");
+        const int step=vertical ? 336 : 1;
+        distances[center+step]=5.7f;
+        if (std::abs(update(12,true).z-6.3f)>.001f)
+            throw std::runtime_error("Repaired through a thin occluder");
+        if (std::abs(panel(-.30f,0,false).z-5.7f)>.001f ||
+            std::abs(panel(.30f,0,true).z-6.3f)>.001f ||
+            std::abs(panel(.30f,3,false).z-6.3f)>.001f ||
+            std::abs(panel(.37f,0,false).z-6.37f)>.001f ||
+            std::abs(panel(2.f,0,false).z-8.f)>.001f)
+            throw std::runtime_error("Surface repair crossed a real boundary");
+    }
     // A slanted wall has affine inverse depth. Suppress ripples while
     // preserving the slope and the silhouette of a thin foreground pole.
-    auto wallError=[&](bool enabled,float amplitude) {
-        gpu.refineDistance=enabled;
+    gpu.options.lod=false; // Measure every original ray independently of display LOD.
+    auto wallError=[&](bool enabled,float amplitude,bool broad=false) {
+        gpu.options.refineDistance=enabled;
         plane(24,100);
         for (int j=0;j<int(pixels);++j) {
             const int u=j%336-168,v=j/336-98;
             distances[pixels+j]=24.f/(1+.001f*u+.0005f*v+
-                amplitude*std::cos(.35f*u)*std::cos(.35f*v));
+                amplitude*(broad ? std::cos(.065f*u) : std::cos(.35f*u)*std::cos(.35f*v)));
         }
         update(12,true);
         double error=0;
@@ -587,6 +631,55 @@ int main() try {
     std::cout<<"Wall MAE (m) "<<rawWall<<" -> "<<corrected<<", clean plane "<<slant<<'\n';
     if (!(corrected<.7*rawWall && slant<.001))
         throw std::runtime_error("Distant wall ripple or slope incorrect");
+    const auto bowed=wallError(false,.018f,true), straightened=wallError(true,.018f,true);
+    std::cout<<"Broad wall MAE (m): "<<bowed<<" -> "<<straightened<<'\n';
+    // A shallow foreground ridge can be pulled back into the wall even
+    // when the colour clearly separates the two. Keep its long axis.
+    for (bool upright : {true,false}) {
+        auto rail=[&](int thickness,float z) {
+            plane(24.36f,80);
+            for (int j=0;j<int(pixels);++j) {
+                const int across=upright ? j%336-168 : j/336-98;
+                if (across < -thickness/2 || across >= (thickness+1)/2) continue;
+                distances[pixels+j]=z;
+                colors[3*(pixels+j)]=210;
+            }
+            return update(12,true);
+        };
+        gpu.options.refineDistance=false;
+        const auto before=rail(1,24.f);
+        gpu.options.refineDistance=true;
+        const auto thin=rail(1,24.f);
+        std::cout<<"Rail depth and width (m): "<<before.z<<", "<<before.sy<<" -> "
+                 <<thin.z<<", "<<thin.sy<<'\n';
+        const float axisX=1-2*(thin.qy*thin.qy+thin.qz*thin.qz);
+        if (std::abs(thin.z-before.z)>.002f || thin.sy>=.7f*before.sy ||
+            std::abs(thin.sx-before.sx)>.001f || thin.confidence>.9f ||
+            std::abs(std::abs(axisX)-(upright ? 0.f : 1.f))>.001f)
+            throw std::runtime_error("Thin rail lost its depth or directional footprint");
+        if (rail(2,18.f).sy>=.8f*.85f*18/336 || rail(3,18.f).sy>=.85f*18/336 ||
+            std::abs(rail(4,18.f).sy-.85f*18/336)>.001f ||
+            std::abs(rail(1,24.36f).sy-.85f*24.36f/336)>.001f)
+            throw std::runtime_error("Rail thickness or painted stripe misclassified");
+    }
+    if (!(straightened<.75*bowed))
+        throw std::runtime_error("Broad wall curvature survived distant refinement");
+    // Outside the short filter, a one-pixel occluder must still stop
+    // both sides of the long filter. Vary only what lies beyond it.
+    for (bool upright : {true,false}) {
+        auto blockedWall=[&](float slope) {
+            plane(24,100);
+            for (int j=0;j<int(pixels);++j) {
+                const int offset=(upright ? j%336-168 : j/336-98)-20;
+                if (offset==0) distances[pixels+j]=18.f;
+                if (offset>0) distances[pixels+j]=24.f/(1+slope*offset);
+            }
+            return update(12,true);
+        };
+        if (std::abs(blockedWall(.001f).z-24.f)>.001f ||
+            std::abs(blockedWall(-.001f).z-24.f)>.001f)
+            throw std::runtime_error("Long wall filter crossed a thin occluder");
+    }
     plane(27,100);
     for (int v=0;v<196;++v) distances[pixels+v*336+168]=24;
     if (std::abs(update(12,true).z-24)>.001f)
@@ -595,7 +688,7 @@ int main() try {
         distances[pixels+j]=24.f/(1.f-.014f*std::clamp(j%336-168,-20,20));
     const auto wall=update(12,true);
     auto sideWall=[&](bool enabled)->Gaussian {
-        gpu.refineDistance=enabled;
+        gpu.options.refineDistance=enabled;
         const LiveView side{{-10,0,wall.z,0},{0,1,0,0},{0,0,1,0},{1,0,0,0},{1,1,.1f,100}};
         const auto size=gpu.order(side,output.data);
         check(cudaMemcpy(scene.data(),output.data,size*sizeof(Gaussian),cudaMemcpyDeviceToHost));
@@ -607,6 +700,75 @@ int main() try {
     if (!(limited.sx<full.sx && limited.sx>=1.5f*limited.sy && limited.sx<=.145f &&
           limited.sy==full.sy && limited.z==full.z))
         throw std::runtime_error("Distant Orbit stretch limit incorrect");
+    // Reorder the same observation at different distances. Source samples
+    // must survive the coarse draw, including the order of equal-depth ties.
+    auto drawPlane=[&](const LiveView& camera) {
+        const auto size=gpu.order(camera,output.data);
+        check(cudaMemcpy(scene.data(),output.data,size*sizeof(Gaussian),cudaMemcpyDeviceToHost));
+        return size;
+    };
+    auto lodPlane=[&]() {
+        input.previousIndex=0;
+        ++input.index;
+        check(cudaMemcpyAsync(depth.data,distances.data(),n*sizeof(float),cudaMemcpyHostToDevice,gpu.stream));
+        check(cudaMemcpyAsync(rgb.data,colors.data(),3*n,cudaMemcpyHostToDevice,gpu.stream));
+        gpu.generate(input,false,false);
+        return drawPlane(view);
+    };
+    for (float z : {12.f,36.f}) {
+        plane(z,100);
+        gpu.options.lod=false;
+        if (lodPlane()!=pixels) throw std::runtime_error("Missing reference plane");
+        const std::vector<Gaussian> fullPlane(scene.begin(),scene.begin()+pixels);
+        gpu.options.lod=true;
+        const auto lodCount=lodPlane();
+        if (z>30) {
+            std::cout<<"Far plane LOD "<<pixels<<" -> "<<lodCount<<'\n';
+            if (lodCount<pixels/4 || lodCount>pixels/3) throw std::runtime_error("Incorrect distant LOD coverage");
+            unsigned merged=0;
+            for (unsigned j=0;j<lodCount;++j) {
+                const auto& g=scene[j];
+                if (!g.valid() || g.z!=z || g.r!=fullPlane.front().r)
+                    throw std::runtime_error("LOD changed uniform colour or depth");
+                if (g.sy>1.9f*fullPlane.front().sy) ++merged;
+            }
+            if (merged*3!=pixels-lodCount) throw std::runtime_error("Incorrect LOD footprint");
+            auto close=view;
+            close.eye[2]=25;
+            close.projection[0]=close.projection[1]=.4f;
+            if (drawPlane(close)!=pixels) throw std::runtime_error("Orbit detail not restored");
+        } else if (lodCount!=pixels) throw std::runtime_error("Near surface decimated");
+        if (std::memcmp(scene.data(),fullPlane.data(),pixels*sizeof(Gaussian)))
+            throw std::runtime_error("LOD modified original samples or tie order");
+        if (z<18) {
+            // The centre of column 302 lies just outside the viewport.
+            // Its 3-sigma ellipse still contributes to the last column.
+            auto cropped=view;
+            cropped.projection[0]=2.54f;
+            cropped.padding=4.f/540;
+            const auto kept=drawPlane(cropped);
+            unsigned overlapCount=0;
+            for (unsigned j=0;j<kept;++j) {
+                const auto x=std::abs(scene[j].x*cropped.projection[0]/z);
+                if (x>1.05f) throw std::runtime_error("Offscreen point kept beyond footprint");
+                if (x>1.f) ++overlapCount;
+            }
+            if (kept<265*196 || kept>=pixels || overlapCount<2*196)
+                throw std::runtime_error("Missing Gaussian coverage at viewport edge");
+        }
+    }
+    for (unsigned v=0;v<196;++v) {
+        colors[3*(pixels+v*336+168)]=255;
+        distances[pixels+v*336+180]=31.f;
+    }
+    const auto detail=lodPlane();
+    unsigned stripeCount=0, poleCount=0;
+    for (unsigned j=0;j<detail;++j) {
+        stripeCount+=scene[j].r==1.f;
+        poleCount+=std::abs(scene[j].z-31.f)<.001f;
+    }
+    if (stripeCount!=196 || poleCount!=196 || detail>=pixels/2)
+        throw std::runtime_error("Distant LOD lost a thin colour or depth boundary");
     // A single moving surface cannot set the common scale. Four or more
     // cameras must agree. The raw depth tensor must remain unchanged.
     std::fill(colors.begin(),colors.end(),100);
@@ -840,6 +1002,155 @@ int main() try {
     std::vector<unsigned char> sourceColours(3*n);
     check(cudaMemcpy(sourceColours.data(),rgb.data,3*n,cudaMemcpyDeviceToHost));
     if (sourceColours!=colors) throw std::runtime_error("Alignment modified captured RGB");
+    // A 6 m panel in front of a 10 m wall. A 25 cm baseline shifts the
+    // panel by ten pixels. The wall dominates the global scale estimate.
+    auto splitPanel=[&](float skew, int shift=0, int tint=0, float zB=6.24f, float yaw=0.f) {
+        std::fill(distances.begin(),distances.end(),0.f);
+        std::fill(colors.begin(),colors.end(),70);
+        input.previousIndex=0;
+        ++input.index;
+        for (int c=0;c<2;++c) {
+            const float cs=std::cos(c*yaw), sn=std::sin(c*yaw);
+            // Keep the ray through the panel centre at column 18 as B turns.
+            const float cx=c ? 18+240*(.25f*cs+6*sn)/(6*cs-.25f*sn) : 308.f;
+            input.cameras[c]={{cs,0,sn,1.38f+.25f*c,0,1,0,0,-sn,0,cs,0},
+                              240,240,cx,98,c ? skew : 0.f};
+            auto cameraDepth=[&](int u,float z) { return z/(cs-sn*(u-cx)/240); };
+            for (unsigned j=0;j<pixels;++j) distances[c*pixels+j]=cameraDepth(j%336,10.f);
+            for (int y=80;y<=116;++y) for (int x=-12;x<=12;++x) {
+                const int i=c*pixels+y*336+(c ? 18+shift : 308)+x;
+                distances[i]=cameraDepth(i%336,c ? zB : 6.f);
+                std::fill_n(colors.begin()+3*i,3,160+c*tint);
+            }
+        }
+        check(cudaMemcpyAsync(depth.data,distances.data(),n*sizeof(float),cudaMemcpyHostToDevice,gpu.stream));
+        check(cudaMemcpyAsync(rgb.data,colors.data(),3*n,cudaMemcpyHostToDevice,gpu.stream));
+        gpu.generate(input,false,false);
+        const auto visiblePanel=gpu.order(view,output.data);
+        check(cudaMemcpy(scene.data(),output.data,visiblePanel*sizeof(Gaussian),cudaMemcpyDeviceToHost));
+        std::array<Gaussian,4> samples{};
+        for (unsigned j=0;j<visiblePanel;++j) {
+            const auto& g=scene[j];
+            if (g.y!=0) continue;
+            const int c=g.seconds>0;
+            const auto& camera=input.cameras[c];
+            const auto* r=camera.pose;
+            const float x=g.x-.25f*c;
+            const float u=camera.cx+240*(r[0]*x+r[8]*g.z)/(r[2]*x+r[10]*g.z)-(c ? 18 : 308);
+            if (std::abs(u)<.001f) samples[c]=g;
+            if (std::abs(u-12.f)<.001f) samples[2+c]=g;
+        }
+        for (const auto& g:samples)
+            if (!g.valid()) throw std::runtime_error("Seam correction lost a camera ray");
+        return samples;
+    };
+    gpu.options.joinSeams=false;
+    const auto separate=splitPanel(.01f);
+    if (gpu.statistics().joined || std::abs(separate[3].z-separate[2].z-.24f)>.001f)
+        throw std::runtime_error("Unexpected correction with seam join disabled");
+    gpu.options.joinSeams=true;
+    const auto joined=splitPanel(.01f);
+    std::cout<<"Seam depth gap (m), centre and contour: "<<std::abs(joined[0].z-joined[1].z)
+             <<", "<<std::abs(joined[2].z-joined[3].z)<<'\n';
+    if (!gpu.statistics().joined || std::abs(joined[0].z-joined[1].z)>.02f ||
+        std::abs(joined[2].z-joined[3].z)>.05f)
+        throw std::runtime_error("Overlapping foreground remains split");
+    for (unsigned k=0;k<joined.size();++k) {
+        const auto& a=separate[k];
+        const auto& b=joined[k];
+        if (a.r!=b.r || a.g!=b.g || a.b!=b.b || std::abs(a.sy/a.z-b.sy/b.z)>1.e-6f ||
+            std::abs(a.z-b.z)>.145f)
+            throw std::runtime_error("Seam correction changed colour, footprint or exceeded its bound");
+    }
+    std::vector<float> originalDepth(n);
+    check(cudaMemcpy(originalDepth.data(),depth.data,n*sizeof(float),cudaMemcpyDeviceToHost));
+    if (originalDepth!=distances) throw std::runtime_error("Seam correction modified captured depth");
+    for (float zB : {6.f,6.24f}) {
+        gpu.options.joinSeams=false;
+        const auto before=splitPanel(.01f,0,0,zB,.23f);
+        gpu.options.joinSeams=true;
+        const auto after=splitPanel(.01f,0,0,zB,.23f);
+        const float gap=std::abs(after[0].z-after[1].z);
+        if (gap>.5f*std::abs(before[0].z-before[1].z)+.002f)
+            throw std::runtime_error("Seam ignored camera rotation or changed an aligned plane");
+    }
+    for (const auto& rejected : {splitPanel(.09f),splitPanel(.01f,3),splitPanel(.01f,0,80),
+                                 splitPanel(.01f,0,0,7.f)}) {
+        if (std::abs(rejected[2].z-6.f)>.001f)
+            throw std::runtime_error("Joined stale, mismatched or occluded contours");
+    }
+    // A textured patch moves eight pixels per exposure at 4 m. At a 50 ms
+    // skew, the second lens sees the same red marker four pixels later.
+    auto crossing=[&](float skew,int direction=1,int peerDirection=1,bool restart=false,bool late=false) {
+        for (int step=0;step<3;++step) {
+            input.previousIndex=step && !(restart && step==2) ? input.index : 0;
+            ++input.index;
+            std::fill(distances.begin(),distances.end(),0.f);
+            std::fill(colors.begin(),colors.end(),50);
+            for (int c=0;c<2;++c) {
+                input.cameras[c]={{1,0,0,1.38f+c*8.f/60,0,1,0,0,0,0,1,0},
+                                  240,240,c ? 28.f : 308.f,98,2.f+step*.1f+c*skew};
+                std::fill_n(distances.begin()+c*pixels,pixels,8.f);
+                if (late && c==1 && step==0) continue;
+                const int dx=c ? peerDirection : direction;
+                const int offset=int(std::lround((8*direction+60*input.toPrevious[3])*skew/.1f));
+                const int mid=(c ? 20 : 308)+(step-2)*8*dx+c*offset;
+                for (int y=72;y<124;++y) for (int x=-16;x<=16;++x) {
+                    if (mid+x<0 || mid+x>=336) continue;
+                    const int i=c*pixels+y*336+mid+x;
+                    unsigned h=unsigned(y*336+x)*2654435761u;
+                    h=(h^(h>>16))*2246822519u;
+                    colors[3*i]=(x==0 && y==100) ? 255 : 120;
+                    colors[3*i+1]=static_cast<unsigned char>(h>>24);
+                    distances[i]=4;
+                }
+            }
+            check(cudaMemcpyAsync(depth.data,distances.data(),n*sizeof(float),cudaMemcpyHostToDevice,gpu.stream));
+            check(cudaMemcpyAsync(rgb.data,colors.data(),3*n,cudaMemcpyHostToDevice,gpu.stream));
+            gpu.generate(input,false,false);
+        }
+        const auto count=gpu.order(view,output.data);
+        check(cudaMemcpy(scene.data(),output.data,count*sizeof(Gaussian),cudaMemcpyDeviceToHost));
+        std::array<float,2> marker{};
+        std::array<unsigned,2> found{};
+        for (unsigned i=0;i<count;++i) {
+            const auto& g=scene[i];
+            if (g.r<.75f) continue;
+            const int c=g.seconds==input.cameras[1].seconds;
+            marker[c]=g.x;
+            ++found[c];
+        }
+        if (found[0]!=1 || found[1]!=1) throw std::runtime_error("Missing moving seam marker");
+        return marker;
+    };
+    gpu.options.motionHandoff=false;
+    const auto lagged=crossing(.05f);
+    if (gpu.statistics().retimed || std::abs(lagged[1]-lagged[0]-4.f/60)>.001f)
+        throw std::runtime_error("Unexpected shift with motion handoff disabled");
+    gpu.options.motionHandoff=true;
+    const auto paired=crossing(.05f);
+    std::cout<<"Moving seam gap (m): "<<lagged[1]-lagged[0]<<" -> "<<paired[1]-paired[0]<<'\n';
+    if (!gpu.statistics().retimed || std::abs(paired[1]-paired[0])>.01f || paired[1]!=lagged[1])
+        throw std::runtime_error("Older exposure lagged the moving object");
+    const auto reversedPair=crossing(.05f,-1,-1);
+    if (std::abs(reversedPair[1]-reversedPair[0])>.01f || std::abs(reversedPair[1]+4.f/60)>.001f)
+        throw std::runtime_error("Reverse motion handoff failed");
+    const auto entering=crossing(.05f,1,1,false,true);
+    if (std::abs(entering[1]-entering[0])>.01f)
+        throw std::runtime_error("Newly visible peer track did not align");
+    const auto swappedPair=crossing(-.05f);
+    if (std::abs(swappedPair[1]-swappedPair[0])>.01f || std::abs(swappedPair[0])>.001f)
+        throw std::runtime_error("Wrong camera shifted after exposure order changed");
+    input.toPrevious[3]=2.f/60;
+    const auto withEgo=crossing(.05f);
+    input.toPrevious[3]=0;
+    if (std::abs(withEgo[1]-withEgo[0])>.01f || std::abs(withEgo[1]-5.f/60)>.001f)
+        throw std::runtime_error("Handoff failed to account for ego motion");
+    for (int test=0;test<3;++test) {
+        const auto rejected=crossing(test==0 ? .12f : .05f,1,test==1 ? -1 : 1,test==2);
+        if (gpu.statistics().retimed || std::abs(rejected[0])>.001f)
+            throw std::runtime_error("Retimed stale, inconsistent or reset tracks");
+    }
     // In B the far plane is hidden from column 16 onwards. A is half a
     // metre to the left, exposing a strip behind the near plane in B.
     view.projection[0]=.75f; // Include both full images at all tested baselines.

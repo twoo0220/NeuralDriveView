@@ -4,7 +4,6 @@ import json
 from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from time import perf_counter as clock
 
 import cv2 as cv
 import numpy as np
@@ -23,13 +22,12 @@ def _cpu_layers(pool, data, frame, maps, images, path):
     parts = list(pool.map(build, CHANNELS))
     points, colors, keep = [np.concatenate(items) for items in zip(*parts)]
     del parts
-    full = pool.submit(virtual, points, colors, EYE, TARGET, return_depth=True)
+    full = pool.submit(virtual, points, colors, EYE, TARGET)
     filtered, rgb = points[keep], colors[keep]
-    strict = pool.submit(virtual, filtered, rgb, EYE, TARGET, return_depth=True)
+    strict = pool.submit(virtual, filtered, rgb, EYE, TARGET)
     if path is not None:
         write_history(frame, filtered, rgb, path)
-    staged = clock()
-    return (*full.result(), len(points), *strict.result(), len(filtered)), staged, None
+    return (*full.result(), *strict.result()), None
 
 
 def _cuda_layers(pool, data, frame, maps, images, path):
@@ -41,12 +39,11 @@ def _cuda_layers(pool, data, frame, maps, images, path):
         saved = pool.submit(write_history, frame, points[keep].cpu().numpy(),
                             colors[keep].cpu().numpy(), path)
     full, strict = raster(points, colors, EYE, TARGET, keep)
-    staged = clock()
-    return (*full, len(points), *strict, int(keep.sum())), staged, saved
+    return (*full, *strict), saved
 
 
 def render_frame(data, boxes, model, i, *, cuda=False, maps=None,
-                 history_path=None, history_dir=None, batch=6):
+                 history_path=None, history_dir=None):
     """Render one 1-based keyframe. Supplied metric maps bypass inference."""
     import torch
     from neuraldrive.depth import calibrate, infer_maps, inputs, predict
@@ -61,10 +58,9 @@ def render_frame(data, boxes, model, i, *, cuda=False, maps=None,
         return image
 
     def past():
-        return list(history_layers(data, boxes, i, EYE, TARGET, history_dir))
+        return list(history_layers(data, boxes, i, history_dir))
 
     layers = _cuda_layers if cuda else _cpu_layers
-    start = clock()
     context = torch.inference_mode() if cuda else nullcontext()
     with context, ThreadPoolExecutor(max_workers=5) as pool:
         history = pool.submit(past)
@@ -72,17 +68,16 @@ def render_frame(data, boxes, model, i, *, cuda=False, maps=None,
         if maps is None:
             if cuda:
                 x = inputs(model, images).cuda()
-                raw = predict(model, x, batch, torch.bfloat16).cpu().numpy()
-                maps = calibrate(data, frame, images, raw)[0]
+                raw = predict(model, x).cpu().numpy()
+                maps = calibrate(data, frame, images, raw)
             else:
                 maps = infer_maps(data, model, i, images)
-        inferred = clock()
-        values, staged, saved = layers(pool, data, frame, maps, images, history_path)
-        image, depth, mask, *_ = merge_layers(*values)
+        values, saved = layers(pool, data, frame, maps, images, history_path)
+        image, depth, mask = merge_layers(*values)
         image, depth = merge_history(image, depth, mask, history.result())
         if saved is not None:
             saved.result()
-    return image, depth, [inferred-start, staged-inferred, clock()-staged]
+    return image, depth
 
 
 def main():
@@ -116,8 +111,8 @@ def main():
             from depth_anything_3.api import DepthAnything3
             from neuraldrive.depth import MODEL
             model = DepthAnything3.from_pretrained(str(MODEL.resolve())).to("cuda").eval()
-        image, depth, _ = render_frame(data, boxes, model, i, cuda=args.cuda, maps=maps,
-                                       history_dir=history, history_path=None if cache.exists() else cache)
+        image, depth = render_frame(data, boxes, model, i, cuda=args.cuda, maps=maps,
+                                    history_dir=history, history_path=None if cache.exists() else cache)
         partial = dest.with_suffix(".partial.npz")
         np.savez(partial, image=image, depth=depth.astype(np.float32),
                  timestamp=frame["LIDAR_TOP"]["timestamp"], pose=data.ego(frame["LIDAR_TOP"]))

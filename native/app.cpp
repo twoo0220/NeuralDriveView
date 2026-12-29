@@ -174,7 +174,7 @@ void initialize(std::optional<uint32_t> requested, Mode mode, const Options& opt
     }
     if (opts.live) {
         auto live = ndv::createLive(gpu.gpu,ctx.device,graphics,gpu.graphics,*opts.live);
-        window->run(gpu.gpu,ctx.device,graphics,gpu.graphics,false,nullptr,false,
+        window->run(gpu.gpu,ctx.device,graphics,gpu.graphics,mode == Mode::OrbitTest,nullptr,false,
                     live->first(),true,nullptr,live.get());
         return;
     }

@@ -3,10 +3,6 @@
 #include "live_surface.cuh"
 
 namespace ndv::road {
-// A coarse colour field, separate from all measured observations. Negative
-// weight marks a blocked ray. Zero marks a gap outside the usable views.
-struct Cell { float r,g,b,w,grain; };
-constexpr int stride=8, fieldSide=48, cells=fieldSide*fieldSide;
 constexpr float spacing=stride*pitch;
 static_assert(fieldSide*stride>side+2*stride);
 

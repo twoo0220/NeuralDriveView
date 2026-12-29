@@ -11,10 +11,18 @@ struct LiveTiming {
         return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
     }
     double gap{}, pacing{}, fence{}, acquire{}, poll{}, cudaHost{}, submit{}, present{}, previousGpu{}, signal{};
-    double reuseHost{};
+    double reuseHost{}, generationLead{}, depthToPresent{};
+    unsigned visible{};
     float generate{}, handoff{}, sort{};
     unsigned source{};
 };
+// Semaphores belong to this submission only. A repeated draw of the
+// current buffer needs neither an external wait nor a release signal.
+struct LiveFrame {
+    GaussianRenderer* renderer{};
+    Semaphore ready{}, reusable{};
+};
+
 // Remains alive across swapchain recreations. The current storage stays
 // Vulkan-owned until the submission which switches to the next slot.
 struct Live {
@@ -22,9 +30,10 @@ struct Live {
     LiveSource& source;
     virtual ~Live() = default;
     virtual GaussianRenderer* first() = 0;
-    virtual GaussianRenderer* prepare(CommandBuffer cmd, const Camera& camera) = 0;
+    // Exactly once after swapchain acquisition, paired with prepare().
+    virtual void stage() = 0;
+    virtual LiveFrame prepare(CommandBuffer cmd, const Camera& camera, Extent2D extent) = 0;
     virtual bool presented() = 0;
-    Semaphore ready, reusable;
     unsigned index = 0;
     unsigned captureIndex = 0;
     decltype(LiveCallbacks::capture) capture = nullptr;

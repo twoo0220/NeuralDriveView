@@ -1,5 +1,6 @@
 #pragma once
 #include "live_temporal.cuh"
+#include "live_surface.cuh"
 
 namespace ndv::stability {
 using temporal::width;
@@ -114,13 +115,6 @@ __global__ void correct(Gaussian* scene,float* depth,const TemporalLink* scratch
     // Small residuals are handled by the existing normal-based fusion.
     change*=__saturatef((fabsf(change)-.006f)/.008f);
     if (change==0) return;
-    auto& g=scene[i];
-    const float x=g.x+change*(g.x+1.38f-cam.pose[3]);
-    const float y=g.y+change*(g.y-cam.pose[7]);
-    const float z=g.z+change*(g.z-cam.pose[11]);
-    if (fabsf(y)<1.15f && x+1.38f>-1.3f && x+1.38f<4.f && z>.1f && z<2.2f) return;
-    g.x=x; g.y=y; g.z=z;
-    g.sx*=1+change; g.sy*=1+change; g.sz*=1+change;
-    depth[i]*=1+change;
+    surface::shiftRay(scene[i],depth[i],cam,change);
 }
 } // namespace ndv::stability

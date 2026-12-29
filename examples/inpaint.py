@@ -6,7 +6,7 @@ import cv2 as cv
 import numpy as np
 import torch
 
-from neuraldrive.dataset import load_scene
+from neuraldrive.dataset import load_camera_streams
 from neuraldrive.reconstruction import InpaintVAE
 
 
@@ -20,7 +20,7 @@ SIZE = (320, 180)
 def images(root, scenes, stride):
     paths = []
     for scene in scenes:
-        streams, _ = load_scene(root, scene, ("CAM_FRONT",))
+        streams, _, _ = load_camera_streams(root, scene, ("CAM_FRONT",))
         paths.extend(root / r["filename"] for r in streams["CAM_FRONT"][::stride])
 
     def read(path):

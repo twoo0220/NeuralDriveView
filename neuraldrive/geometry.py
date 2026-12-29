@@ -131,15 +131,11 @@ class Dataset:
         samples = sorted((s for s in table("sample") if s["scene_token"] == scenes[scene]["token"]),
                          key=lambda s: s["timestamp"])
         groups = {s["token"]: {} for s in samples}
-        self.lidar_rows = {}
         for row in table("sample_data"):
-            if row["sample_token"] not in groups:
+            if not row["is_key_frame"] or row["sample_token"] not in groups:
                 continue
             sensor = channels[self.calibration(row)["sensor_token"]]
-            if sensor == "LIDAR_TOP":
-                self.lidar_rows[row["token"]] = row
-            if row["is_key_frame"]:
-                groups[row["sample_token"]][sensor] = row
+            groups[row["sample_token"]][sensor] = row
         self.frames = list(groups.values())
         required = set(CHANNELS)
         if require_lidar:
@@ -154,66 +150,17 @@ class Dataset:
     def ego(self, row):
         return transform(self.pose[row["ego_pose_token"]])
 
-    def cloud(self, frame, sweeps=1):
+    def cloud(self, frame):
+        """Read the keyframe scan in its capture-time ego coordinates."""
         row = frame["LIDAR_TOP"]
-        reference = self.ego(row)
-        clouds = []
-        for i in range(sweeps):
-            path = self.root / row["filename"]
-            if path.stat().st_size % 20:
-                raise ValueError("Incomplete LiDAR record")
-            raw = np.fromfile(path, dtype="<f4").reshape(-1, 5)
-            matrix = transform(self.calibration(row))
-            if i:
-                matrix = np.linalg.solve(reference, self.ego(row) @ matrix)
-            clouds.append(apply(matrix, raw[:, :3]))
-            prev = self.lidar_rows.get(row["prev"])
-            if prev is None:
-                break
-            if prev["timestamp"] >= row["timestamp"] or prev["next"] != row["token"]:
-                raise ValueError("Invalid LiDAR time sequence")
-            row = prev
-        return np.concatenate(clouds)
+        path = self.root / row["filename"]
+        if path.stat().st_size % 20:
+            raise ValueError("Incomplete LiDAR record")
+        raw = np.fromfile(path, dtype="<f4").reshape(-1, 5)
+        return apply(transform(self.calibration(row)), raw[:, :3])
 
     def camera(self, reference, row):
         return camera_matrices(self.ego(reference), self.ego(row), self.calibration(row))
-
-
-def colorize(data, frame, sweeps=1):
-    xyz = data.cloud(frame, sweeps)
-    colors = np.zeros((len(xyz), 3), np.uint8)
-    best = np.full(len(xyz), -1.)
-    overlay = None
-    for channel in CHANNELS:
-        row = frame[channel]
-        image = cv.imread(str(data.root / row["filename"]))
-        if image is None:
-            raise ValueError("Cannot decode " + row["filename"])
-        h, w = image.shape[:2]
-        matrix, k = data.camera(frame["LIDAR_TOP"], row)
-        points = apply(matrix, xyz)
-        idx, pixels = project(points, k, w, h)
-        depth = points[idx, 2]
-        x, y = pixels.T
-        if channel == "CAM_FRONT":
-            overlay = image.copy()
-            # Near points are red, far points blue. Saturate beyond 60 m.
-            lut = cv.applyColorMap(np.arange(256, dtype=np.uint8), cv.COLORMAP_TURBO)[:, 0]
-            bins = np.clip(245 - depth * 4, 10, 245).astype(int)
-            for j in depth.argsort()[::-1]:
-                cv.circle(overlay, tuple(pixels[j]), 3, lut[bins[j]].tolist(), -1, cv.LINE_AA)
-            front_count = len(idx)
-        # Keep the nearest return per image pixel, then prefer the most frontal observation.
-        flat = y*w + x
-        order = depth.argsort()
-        take = order[np.unique(flat[order], return_index=True)[1]]
-        score = depth / np.linalg.norm(points[idx], axis=1)
-        take = take[score[take] > best[idx[take]]]
-        best[idx[take]] = score[take]
-        colors[idx[take]] = image[y[take], x[take]]
-    valid = best >= 0
-    print(f"points={len(xyz)} front={front_count} colored={valid.sum()}")
-    return overlay, xyz[valid], colors[valid]
 
 
 def viewpoint(eye, target):
@@ -228,7 +175,7 @@ def viewpoint(eye, target):
     return basis, k
 
 
-def virtual(xyz, colors, eye, target, radius=2, *, return_depth=False):
+def virtual(xyz, colors, eye, target, radius=2):
     basis, k = viewpoint(eye, target)
     points = (xyz - eye) @ basis.T
     idx, pixels = project(points, k, 960, 540)
@@ -241,6 +188,4 @@ def virtual(xyz, colors, eye, target, radius=2, *, return_depth=False):
     kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (size, size))
     visible = cv.dilate(ranks, kernel).astype(int)
     palette = np.vstack([np.array([[24, 17, 12]], np.uint8), colors[idx[order]]])
-    if return_depth:
-        return palette[visible], np.r_[0., points[idx[order], 2]][visible]
-    return palette[visible], (visible == 0).astype(np.uint8)*255
+    return palette[visible], np.r_[0., points[idx[order], 2]][visible]

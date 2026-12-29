@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -40,6 +41,16 @@ struct LiveCallbacks {
     int (*capture)(const void*,uint32_t,uint32_t,int);
 };
 
+// Shared defaults for the demo and the callback-based live renderer.
+struct SceneOptions {
+    bool stabilizeBackground = true;
+    bool refineDistance = true;
+    bool repairSurface = true;
+    bool joinSeams = true;
+    bool motionHandoff = true;
+    bool lod = true;
+};
+
 enum class PlaybackKey { Previous, Next, Restart, Pause };
 enum class PollResult { End = -1, Idle, Frame, Reset };
 
@@ -48,6 +59,10 @@ enum class PollResult { End = -1, Idle, Frame, Reset };
 struct LiveSource {
     virtual ~LiveSource() = default;
     virtual PollResult poll(LiveInput& input) = 0;
+    // Optional borrowed Win32 event, valid until the next poll. Callbacks
+    // and non-native replay keep polling once per display frame.
+    virtual void* depthEvent() const { return nullptr; }
+    std::chrono::steady_clock::time_point depthReadyAt{};
     virtual void presented(unsigned, unsigned, unsigned, unsigned, float) {}
     virtual void command(PlaybackKey) {}
     virtual bool isPaused() const { return false; }
@@ -58,8 +73,7 @@ struct LiveSource {
     bool groundFill = false;
     bool edgeFill = true;
     bool motionShape = true;
-    bool stabilizeBackground = true;
-    bool refineDistance = true;
+    SceneOptions options;
     unsigned captureIndex = 0;
     decltype(LiveCallbacks::capture) capture = nullptr;
 };

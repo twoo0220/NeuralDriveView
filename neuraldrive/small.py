@@ -17,16 +17,7 @@ class DepthMaps:
     """Six maps in GRID order, with intrinsics at depth resolution."""
     depth: torch.Tensor
     intrinsics: np.ndarray
-    confidence: torch.Tensor | None
-    sky: torch.Tensor | None
-    scale: float
     rgb: torch.Tensor  # same pixels as the network input, uint8 HWC per camera
-
-    def record_stream(self, stream):
-        """Keep CUDA storage alive for asynchronous work on a consumer stream."""
-        for tensor in (self.depth, self.confidence, self.sky, self.rgb):
-            if tensor is not None:
-                tensor.record_stream(stream)
 
 
 def prepare(images, cameras, pool=None):
@@ -100,11 +91,7 @@ class SmallDepth(DepthPredictor):
             if not np.isfinite(scale) or scale <= 0:
                 raise ValueError("Invalid DA3 pose scale")
             depth = (raw["depth"][0].squeeze(-1).float() / float(scale)).contiguous()
-            conf = raw.get("depth_conf")
-            sky = raw.get("sky")
-            maps = DepthMaps(depth, k, None if conf is None else conf[0],
-                             None if sky is None else sky[0] >= .5, float(scale), colors)
             # This scalar read also waits for all map writes on the worker stream.
             if depth.shape != (len(GRID), 196, 336) or not (torch.isfinite(depth) & (depth > 0)).all().item():
                 raise ValueError("Invalid DA3 depth maps")
-            return maps
+            return DepthMaps(depth, k, colors)

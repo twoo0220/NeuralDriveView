@@ -1,7 +1,5 @@
-"""Pass resized RGB and calibration to the selected C++ inference module."""
+"""Pass resized RGB and calibration to the C++ TorchScript module."""
 import ctypes as ct
-import os
-from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -10,23 +8,16 @@ import torch
 from neuraldrive.small import DepthMaps, DepthPredictor, prepare
 
 
-class NativeDepth(DepthPredictor):
-    def __init__(self, backend, directory, pool):
-        dll, suffix = {"tensorrt": ("trt", "engine"), "torchscript": ("torch", "pt")}[backend]
-        library = Path(directory) / f"ndv_depth_{dll}.dll"
-        model = Path("build/depth") / f"da3-small.{suffix}"
+class TorchScriptDepth(DepthPredictor):
+    def __init__(self, directory, pool):
+        library = Path(directory) / "ndv_depth_torch.dll"
+        model = Path("build/depth/da3-small.pt")
         if not library.is_file() or not model.is_file():
-            raise FileNotFoundError(f"{backend} requires {library.name} and {model}. "
+            raise FileNotFoundError(f"TorchScript requires {library.name} and {model}. "
                                     "Build the selected backend and model first.")
         self.pool = pool
         self.stream = torch.cuda.Stream()
-        with ExitStack() as search:
-            if backend == "tensorrt":
-                root = Path(os.environ.get("TENSORRT_ROOT", "build/TensorRT")).resolve()
-                for subdir in (root/"bin", root/"lib"):
-                    if subdir.is_dir():
-                        search.enter_context(os.add_dll_directory(str(subdir)))
-            self.lib = ct.CDLL(str(library.resolve()))
+        self.lib = ct.CDLL(str(library.resolve()))
         self.handle = ct.c_void_p()
         self.lib.ndv_depth_open.argtypes = [ct.c_wchar_p, ct.c_int, ct.POINTER(ct.c_void_p),
                                             ct.c_char_p, ct.c_uint]
@@ -61,4 +52,4 @@ class NativeDepth(DepthPredictor):
             scale = ct.c_float()
             self._call(self.lib.ndv_depth_run, self.handle, colors.data_ptr(), ext.ctypes.data,
                        k.ctypes.data, depth.data_ptr(), self.stream.cuda_stream, ct.byref(scale))
-            return DepthMaps(depth, k, None, None, scale.value, colors)
+            return DepthMaps(depth, k, colors)

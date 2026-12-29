@@ -9,11 +9,6 @@ CHANNELS = ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT",
             "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT")
 
 
-def load_scene(root, name, channels=CHANNELS):
-    streams, cal, _ = load_camera_streams(root, name, channels)
-    return streams, cal
-
-
 class CameraCatalog:
     """One metadata index per dataset. Never cache images or replay state."""
 
@@ -88,18 +83,6 @@ def _camera_streams(catalog, name, channels):
                     and t.shape == (3,) and np.isfinite(t).all()):
                 raise ValueError(f"Invalid calibration: {channel}")
     return streams, cal, poses
-
-
-def align(streams):
-    """Match independently within one scene. Ties prefer the earlier frame."""
-    ref = np.array([r["timestamp"] for r in streams["CAM_FRONT"]])
-    matches = {}
-    for channel, rows in streams.items():
-        times = np.array([r["timestamp"] for r in rows])
-        right = np.searchsorted(times, ref).clip(1, len(times) - 1)
-        idx = np.where(ref - times[right-1] <= times[right] - ref, right-1, right)
-        matches[channel] = idx, (times[idx] - ref) / 1000
-    return matches
 
 
 GRID = ("CAM_FRONT_LEFT", "CAM_FRONT", "CAM_FRONT_RIGHT",

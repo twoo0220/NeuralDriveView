@@ -1,5 +1,6 @@
 #pragma once
 #include "live_surface.cuh"
+#include "live_temporal.cuh"
 
 namespace ndv::overlap {
 using surface::width;
@@ -15,13 +16,6 @@ struct Match {
 // GRID order: front left, front, front right, back left, back, back right.
 // Compare only the two neighbouring lenses on the physical camera ring.
 __device__ constexpr int neighbours[6][2]={{3,1},{0,2},{1,5},{4,0},{5,3},{2,4}};
-constexpr int bins=161, edges=12;
-
-struct Balance {
-    unsigned histogram[edges][4][bins];
-    float shift[edges][4];
-};
-
 __device__ inline float bilinear(float a,float b,float c,float d,float x,float y) {
     return (1-y)*(a+(b-a)*x)+y*(c+(d-c)*x);
 }
@@ -235,6 +229,85 @@ __global__ void apply(const Match* matches,float* depth,const unsigned char* rgb
         const float value=output[k]+clipped(factor*shift[k],12.f);
         output[k]=static_cast<unsigned char>(__float2uint_rn(fminf(255.f,fmaxf(0.f,value))));
     }
+}
+
+// Return the directions of a foreground silhouette. Reject the far side
+// of an occlusion. The centre can lack a match only at a supported contour.
+__device__ inline int contour(int i,int other,const LiveInput& input,const Match* matches) {
+    const float d=input.depth[i];
+    int sides=0, support=0;
+    for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
+        const int j=i+y*width+x;
+        const float z=input.depth[j];
+        if (abs(x)+abs(y)==1) {
+            if (!(z>=.94f*d && z<100.f)) return -1;
+            if (z>1.08f*d) sides|=x<0 ? 1 : x>0 ? 2 : y<0 ? 4 : 8;
+        }
+        const auto& m=matches[j];
+        if (m.weight>0 && m.camera==other && fabsf(z-d)<.04f*d &&
+            surface::contrast(input.rgb+3*i,input.rgb+3*j)<=28) ++support;
+    }
+    if (support<3 || (!sides && !(matches[i].weight>0 && matches[i].camera==other))) return -1;
+    return sides;
+}
+
+// Project from the common axle-midpoint frame. Require a full 3x3 stencil
+// within the receiving image, including the rear-camera vehicle crop.
+__device__ inline int seamPixel(const Gaussian& g,const LiveCamera& cam,int c,float& u,float& v) {
+    const auto s=cam.pose;
+    const auto p=cameraAxes(s,g.x+1.38f-s[3],g.y-s[7],g.z-s[11]);
+    if (!(p.z>1 && p.z<45)) return -1;
+    u=cam.cx+cam.fx*p.x/p.z;
+    v=cam.cy+cam.fy*p.y/p.z;
+    const int rows=c==4 ? surface::rearRows : height;
+    if (!(u>=1 && u<width-1.5f && v>=1 && v<rows-1.5f)) return -1;
+    return c*pixels+int(v+.5f)*width+int(u+.5f);
+}
+
+// Use the finished surfaces in BOTH cameras before moving either of them.
+// Intersect the original ray with the other surface's tangent plane instead
+// of averaging camera depths, which differ even on a perfectly aligned wall.
+__global__ void estimateSeam(const __grid_constant__ LiveInput input,const Match* matches,
+                             const Gaussian* scene,const unsigned char* mask,float* shifts) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=LiveCuda::cameraCount) return;
+    shifts[i]=0;
+    const int c=i/pixels,u=i%width,v=i%pixels/width;
+    const auto& g=scene[i];
+    if (u<1 || u>=width-1 || v<1 || v>=(c==4 ? surface::rearRows : height)-1 ||
+        border(float(u))>128 || !(g.opacity>0)) return;
+    const int other=neighbours[c][u>=width/2];
+    const auto& a=input.cameras[c];
+    const auto& b=input.cameras[other];
+    const float skew=fabsf(a.seconds-b.seconds);
+    const float window=mask[i] ? .025f : .080f;
+    if (!(skew<window) || mask[i]==1) return;
+    float bx,by;
+    const int j=seamPixel(g,b,other,bx,by);
+    if (j<0 || fabsf(bx-u)<width/2 || border(bx)>128 || mask[i]!=mask[j]) return;
+    const auto& q=scene[j];
+    if (!(q.opacity>0) || surface::contrast(input.rgb+3*i,input.rgb+3*j)>24) return;
+    float ax,ay;
+    if (seamPixel(q,a,c,ax,ay)<0 || (ax-u)*(ax-u)+(ay-v)*(ay-v)>2.25f) return;
+    const auto n=temporal::normal(q), m=temporal::normal(g);
+    if (n.x*m.x+n.y*m.y+n.z*m.z<.94f) return;
+    const float x=g.x+1.38f-a.pose[3], y=g.y-a.pose[7], z=g.z-a.pose[11];
+    const float denom=n.x*x+n.y*y+n.z*z;
+    const float length=sqrtf(x*x+y*y+z*z);
+    if (denom<.30f*length) return;
+    const float delta=(n.x*(q.x-g.x)+n.y*(q.y-g.y)+n.z*(q.z-g.z))/denom;
+    if (!(fabsf(delta)<.05f && fabsf(delta)*length<.32f && fabsf(delta)*length>.002f)) return;
+    const int side=contour(i,other,input,matches);
+    if (side<0 || side!=contour(j,c,input,matches)) return;
+    const float t=skew/window;
+    shifts[i]=.45f*(1-t*t)*delta;
+}
+
+__global__ void applySeam(Gaussian* scene,float* depth,CameraRig rig,const float* shifts,SceneStats* stats) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=LiveCuda::cameraCount || shifts[i]==0) return;
+    if (surface::shiftRay(scene[i],depth[i],rig.cameras[i/pixels],shifts[i]))
+        atomicAdd(&stats->joined,1u);
 }
 
 // A sees the background. Look for an occluding edge in B and require an

@@ -83,6 +83,8 @@ class DepthSource:
     def __init__(self, catalog, ground_history, temporal, backend="pytorch", directory=""):
         if ct.sizeof(Frame) != 3560 or GRID[1] != "CAM_FRONT" or GRID[4] != "CAM_BACK":
             raise RuntimeError("Unexpected live frame layout or camera order")
+        if backend not in ("pytorch", "torchscript"):
+            raise ValueError("The Python replay supports pytorch or torchscript. Use the native demo for TensorRT.")
         os.environ.setdefault("DA3_LOG_LEVEL", "WARN")
         self.catalog = catalog
         self.ground_history = ground_history
@@ -91,8 +93,8 @@ class DepthSource:
         if backend == "pytorch":
             self.model = SmallDepth(pool=self.pool)
         else:
-            from neuraldrive.native_depth import NativeDepth
-            self.model = NativeDepth(backend, directory, self.pool)
+            from neuraldrive.native_depth import TorchScriptDepth
+            self.model = TorchScriptDepth(directory, self.pool)
         self.device = torch.cuda.current_device()
         self.stream = self.current = self.history = None
         self.session = ExitStack()

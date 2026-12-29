@@ -5,26 +5,29 @@
 #include <cuda_runtime_api.h>
 
 namespace ndv {
-struct LiveView { float eye[4], right[4], down[4], forward[4], projection[4]; };
-struct TemporalLink;
-namespace motion { struct Track; }
+struct LiveView {
+    float eye[4], right[4], down[4], forward[4], projection[4];
+    float padding=.351f; // Use the shader's full margin without a viewport.
+};
+namespace grid {
+constexpr int width=336, height=196, pixels=width*height;
+}
+struct SceneBuffers;
 namespace road {
-struct Cell;
 // Planar transform from the current axle frame to the first continuous one.
 struct Anchor { float c=1,s=0,x=0,y=0; };
 }
-namespace overlap { struct Balance; }
 struct CameraRig { LiveCamera cameras[6]; };
 struct SceneStats {
     unsigned visible, fused, adjusted;
     float scaleChange;
     unsigned candidates, tracked, longest, excluded;
-    unsigned recovered, shaped;
+    unsigned recovered, shaped, repaired, joined, retimed, strips;
 };
 
 class LiveCuda {
 public:
-    static constexpr unsigned cameraCount = 6*336*196;
+    static constexpr unsigned cameraCount = 6*grid::pixels;
     static constexpr unsigned roadSide = 336;
     static constexpr unsigned sceneCapacity = cameraCount+roadSide*roadSide;
     // One optional background reference per 4x4 source tile, padded to a warp.
@@ -45,37 +48,33 @@ public:
     // semaphore signal on this stream before Vulkan uses the ordered prefix.
     unsigned orderForVulkan(const LiveView& view, Gaussian* out, bool showMotion, float elapsed);
     bool inTransition() const { return interpolating; }
-    bool stabilizeBackground=true;
-    bool refineDistance=true;
+    SceneOptions options;
     const SceneStats& statistics() const { return stats; }
     unsigned fused() const { return stats.fused; }
     unsigned adjusted() const { return stats.adjusted; }
     float scale() const { return 1.f+stats.scaleChange; }
 private:
-    Gaussian* scene{};
-    Gaussian* previous{};
-    Gaussian* ground{};
+    SceneBuffers* buffers{};
+    unsigned slot=0;
     LiveTransition transition{};
     bool interpolating=false;
-    TemporalLink* links{};
-    unsigned char *streak{}, *priorStreak{};
-    unsigned char *luma{}, *priorLuma{}, *mask{}, *priorMask{};
-    motion::Track *tracks{}, *priorTracks{};
+    bool useHandoff=false;
     CameraRig rig{};
     unsigned lastIndex{};
-    SceneStats stats{}, *counters{};
+    SceneStats stats{};
     SceneStats* readback{};
     cudaEvent_t countReady{};
     unsigned active = cameraCount;
-    unsigned *background{};
+    bool useLod=false;
     bool useBackground=false;
-    road::Cell* floorCells{};
     road::Anchor floorAnchor{};
     bool floorReady=false;
     unsigned floorSlot=0;
-    overlap::Balance* edgeBalance{};
     void* workspace{};
-    size_t bytes{};
+    size_t sortScratchBytes{};
+    void alignCameras(LiveInput& refined, const CameraRig& current, bool continuous);
+    void generateGround(const LiveInput& input, bool groundFill, float gap);
+    void classifyLod(bool continuous);
     void reset() noexcept;
 };
 } // namespace ndv

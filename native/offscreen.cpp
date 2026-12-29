@@ -4,7 +4,7 @@
 #include "cloud.h"
 #include "orbit.h"
 #include "drive.h"
-#include "transition.h"
+#include "scene_pass.h"
 #include "gaussian_renderer.h"
 #include "tests/gaussian_reference.h"
 #include <optional>
@@ -24,13 +24,6 @@ using namespace ndv;
 constexpr uint32_t width = 960, height = 540;
 constexpr size_t pixels = width * height;
 constexpr DeviceSize planeBytes = pixels * 4;
-
-constexpr uint32_t vertexCode[] =
-#include "offscreen.vert.inc"
-;
-constexpr uint32_t fragmentCode[] =
-#include "offscreen.frag.inc"
-;
 
 Camera orbit(int step) {
     // Vehicle coordinates: +X forward, +Y left, +Z up. Look at (0,0,0.5).
@@ -121,29 +114,16 @@ void verifyOffscreen(VkPhysicalDevice physical, VkDevice logical, VkQueue graphi
     const std::array<ImageView, 2> views{*color.view, *depth.view};
     const auto framebuffer = device.createFramebufferUnique(
         FramebufferCreateInfo{{}, *pass, 2, views.data(), width, height, 1});
-    const PushConstantRange cameraRange{ShaderStageFlagBits::eVertex, 0, sizeof(Camera)};
-    const auto layout = device.createPipelineLayoutUnique(
-        PipelineLayoutCreateInfo{}.setPushConstantRanges(cameraRange));
     std::optional<GaussianRenderer> fixtureRenderer;
     auto* splats = imported;
     std::vector<Gaussian> fixture;
-    UniquePipeline pipeline;
-    Vehicle car;
-    if (gaussian) {
-        if (!splats) {
-            fixture = gaussianFixture();
-            fixtureRenderer.emplace(gpu,device,queue,family,fixture);
-            splats = &*fixtureRenderer;
-        }
-        pipeline = splats->pipeline(*pass,{width,height});
-    } else {
-        pipeline = points ? points->pipeline(device,*pass,*layout,{width,height})
-            : makePipeline(device, *pass, *layout, {width, height}, vertexCode, fragmentCode);
+    if (gaussian && !splats) {
+        fixture=gaussianFixture();
+        fixtureRenderer.emplace(gpu,device,queue,family,fixture);
+        splats=&*fixtureRenderer;
     }
-    if (!gaussian || withVehicle) car.create(gpu, device, *pass, *layout, {width, height});
-    std::optional<Transition> transition;
-    if (drive && drive->smooth())
-        transition.emplace(gpu,device,*pass,Extent2D{width,height},*layout,*splats);
+    const SceneConfig config{points,splats,withVehicle,drive && drive->smooth()};
+    const ScenePass scenePass(gpu,device,*pass,{width,height},config,ScenePass::Target::Offscreen);
 
     // Readback is only used by this test. Keep both planes in a single mapped buffer.
     UniqueDeviceMemory memory;
@@ -154,37 +134,17 @@ void verifyOffscreen(VkPhysicalDevice physical, VkDevice logical, VkQueue graphi
     const auto pool = device.createCommandPoolUnique({CommandPoolCreateFlagBits::eResetCommandBuffer, family});
     const auto cmd = device.allocateCommandBuffers({*pool, CommandBufferLevel::ePrimary, 1}).front();
     const auto fence = device.createFenceUnique({});
-    const std::array<ClearValue, 2> clear{
-        ClearColorValue{imported ? std::array<float, 4>{.006f,.011f,.02f,0}
-                                 : std::array<float, 4>{0,0,0,gaussian ? 0.f : 1.f}},
-        ClearDepthStencilValue{1.f, 0}};
+    const ClearColorValue clearColor{imported ? std::array<float,4>{.006f,.011f,.02f,0}
+                                              : std::array<float,4>{0,0,0,gaussian ? 0.f : 1.f}};
     const Rect2D rect{{0,0}, {width, height}};
 
-    enum class Scene { Planes, Car, CarFirst, CarLast };
-    auto draw = [&](const Camera& camera, uint32_t first, Frame& frame, Scene scene = Scene::Planes,
+    using Car=ScenePass::Car;
+    auto draw = [&](const Camera& camera, uint32_t first, Frame& frame, Car car = Car::Hidden,
                     const Drive::View* view = nullptr) {
         cmd.reset();
         cmd.begin(CommandBufferBeginInfo{CommandBufferUsageFlagBits::eOneTimeSubmit});
-        const bool blending = view && view->weight > 0;
-        if (blending) transition->render(cmd,camera,*view);
-        cmd.beginRenderPass(RenderPassBeginInfo{*pass, *framebuffer, rect}.setClearValues(clear),
-                            SubpassContents::eInline);
-        if (!splats || withVehicle)
-            cmd.pushConstants(*layout, ShaderStageFlagBits::eVertex, 0, sizeof(camera), &camera);
-        if (!blending && (scene == Scene::Car || scene == Scene::CarFirst)) car.draw(cmd);
-        if (blending) transition->resolve(cmd,view->weight);
-        else if (scene != Scene::Car) {
-            cmd.bindPipeline(PipelineBindPoint::eGraphics, *pipeline);
-            if (view) view->renderer->draw(cmd,view->camera,{width,height},view->vehicle);
-            else if (splats) splats->draw(cmd,camera,{width,height},withVehicle ? Vec{0,0,1,0} : Vec{});
-            else if (points) points->draw(cmd);
-            else {
-                cmd.draw(4, 1, 0, first);
-                cmd.draw(4, 1, 0, 1-first);
-            }
-        }
-        if (scene == Scene::CarLast) car.draw(cmd);
-        cmd.endRenderPass();
+        const Drive::View fixed{{splats,camera,0,withVehicle ? Vec{0,0,1,0} : Vec{}}};
+        scenePass.record(cmd,*framebuffer,camera,view ? *view : fixed,clearColor,car,first);
         auto copy = [&](Image src, ImageAspectFlagBits aspect, DeviceSize offset) {
             const BufferImageCopy region{offset, 0, 0, {aspect, 0, 0, 1}, {}, {width, height, 1}};
             cmd.copyImageToBuffer(src, ImageLayout::eTransferSrcOptimal, *buffer, region);
@@ -222,7 +182,7 @@ void verifyOffscreen(VkPhysicalDevice physical, VkDevice logical, VkQueue graphi
             const float yaw = 24.f*std::sin(float(seconds/drive->duration())*6.2831853f);
             const auto cam = Orbit{yaw}.camera(rect.extent);
             const auto view = drive->sample(seconds,cam);
-            draw(cam,0,normal,Scene::CarFirst,&view);
+            draw(cam,0,normal,Car::First,&view);
             if (view.number != previous) {
                 if (previous && view.number != previous+1) throw std::runtime_error("Skipped keyframe");
                 if (!rgba && view.weight > 0) {
@@ -231,7 +191,7 @@ void verifyOffscreen(VkPhysicalDevice physical, VkDevice logical, VkQueue graphi
                     Frame nearest;
                     auto single = view;
                     single.weight = 0;
-                    draw(cam,0,nearest,Scene::CarFirst,&single);
+                    draw(cam,0,nearest,Car::First,&single);
                     if (normal.depth != nearest.depth)
                         throw std::runtime_error("Transition changed vehicle depth");
                     for (size_t j=0; j<pixels; ++j)
@@ -254,7 +214,7 @@ void verifyOffscreen(VkPhysicalDevice physical, VkDevice logical, VkQueue graphi
             video.close();
             if (!video) throw std::runtime_error("Cannot write RGBA drive");
         }
-        if (transition && !rgba) {
+        if (config.smooth && !rgba) {
             if (!checked) throw std::runtime_error("No transition was sampled");
             std::cout << "PASS: preserved vehicle depth and colour at " << checked << " transitions\n";
         }
@@ -270,8 +230,8 @@ void verifyOffscreen(VkPhysicalDevice physical, VkDevice logical, VkQueue graphi
             draw(camera, 0, normal);
             size_t visible = 0, overlap = 0;
             if (withVehicle) {
-                draw(camera,0,isolated,Scene::Car);
-                draw(camera,0,combined,Scene::CarFirst);
+                draw(camera,0,isolated,Car::Only);
+                draw(camera,0,combined,Car::First);
                 if (isolated.depth != combined.depth) throw std::runtime_error("Vehicle depth changed");
                 for (size_t i=0; i<pixels; ++i) {
                     if (isolated.depth[i] == 1.f) {
@@ -333,13 +293,13 @@ void verifyOffscreen(VkPhysicalDevice physical, VkDevice logical, VkQueue graphi
             samples.push_back({z,0,z,1, 0,0,0,1, .04f,.04f,.01f,1, 1,1,1,0});
         GaussianRenderer probes(gpu,device,queue,family,samples);
         Drive::View view{{&probes,top,0,{}}};
-        draw(top,0,normal,Scene::Planes,&view);
+        draw(top,0,normal,Car::Hidden,&view);
         const size_t center=(height/2)*width+width/2;
         const auto road=normal.color[center], raised=normal.color[center+54];
         if (road[0]<200 || raised[0]<200) throw std::runtime_error("Missing shadow probes");
         auto brightness=[&](float x,float y) {
             view.vehicle={y,-x,0,1};
-            draw(top,0,normal,Scene::Planes,&view);
+            draw(top,0,normal,Car::Hidden,&view);
             if (normal.color[center+54]!=raised || normal.color[center][3]!=road[3])
                 throw std::runtime_error("Contact shadow changed raised colour or road coverage");
             return normal.color[center][0];
@@ -366,9 +326,9 @@ void verifyOffscreen(VkPhysicalDevice physical, VkDevice logical, VkQueue graphi
             validate(normal, step);
         }
         // Compare the combined frame with the nearest depth of the two isolated renders.
-        draw(camera, 0, isolated, Scene::Car);
-        draw(camera, 0, combined, Scene::CarLast);
-        draw(camera, 0, reversed, Scene::CarFirst);
+        draw(camera, 0, isolated, Car::Only);
+        draw(camera, 0, combined, Car::Last);
+        draw(camera, 0, reversed, Car::First);
         size_t front = 0, behind = 0, missing = 0, emptyBackground = 0;
         for (size_t i = 0; i < pixels; ++i) {
             if (normal.depth[i] == 1.f) ++emptyBackground;

@@ -3,21 +3,9 @@
 #include "live_surface.cuh"
 
 namespace ndv::motion {
-using temporal::width;
-using temporal::height;
-using temporal::pixels;
-
-constexpr int pitch=8, cols=width/pitch, rows=height/pitch;
-constexpr int tiles=cols*rows, count=6*tiles;
-
 struct Flow {
     int oldPixel;
     float dx, dy, depth, residual;
-};
-struct Track {
-    float vx, vy, depth; // residual image velocity (pixels/s), optical depth (m)
-    unsigned age;        // number of consecutive supported displacements
-    bool isolated;       // allow only one exposure without spatial support
 };
 
 __device__ inline float opticalDepth(const Gaussian& g,const LiveCamera& cam) {

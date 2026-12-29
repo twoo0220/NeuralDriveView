@@ -31,7 +31,7 @@ def cloud(data, frame, maps, images, stride=3):
 
 
 @torch.inference_mode()
-def raster(points, colors, eye, target, keep=None, radius=2):
+def raster(points, colors, eye, target, keep, radius=2):
     basis,k = viewpoint(eye,target)
     h,w = 540,960
     p = (points.double()-torch.as_tensor(eye,device='cuda')) @ torch.as_tensor(basis.T,device='cuda')
@@ -60,6 +60,4 @@ def raster(points, colors, eye, target, keep=None, radius=2):
         return palette[idx].cpu().numpy(),depths[idx].cpu().numpy()
 
     full = render(order)
-    if keep is None:
-        return full
     return full,render(torch.where(keep,order,sentinel))

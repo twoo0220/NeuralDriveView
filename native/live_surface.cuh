@@ -1,12 +1,26 @@
 #pragma once
-#include "live_cuda.h"
-#include <cuda_runtime.h>
+#include "live_buffers.cuh"
 
 namespace ndv::surface {
-constexpr int width=336, height=196, pixels=width*height;
+using grid::width;
+using grid::height;
+using grid::pixels;
 // CAM_BACK includes the ego body from row 185. Never use these pixels
 // as neighbours when refining the final road row.
 constexpr int rearRows=185;
+
+// Move along the original camera ray so the same pixel still owns the
+// observation. Keep the angular footprint and the private depth in sync.
+__device__ inline bool shiftRay(Gaussian& g,float& depth,const LiveCamera& cam,float change) {
+    const float x=g.x+change*(g.x+1.38f-cam.pose[3]);
+    const float y=g.y+change*(g.y-cam.pose[7]);
+    const float z=g.z+change*(g.z-cam.pose[11]);
+    if (fabsf(y)<1.15f && x+1.38f>-1.3f && x+1.38f<4.f && z>.1f && z<2.2f) return false;
+    g.x=x; g.y=y; g.z=z;
+    g.sx*=1+change; g.sy*=1+change; g.sz*=1+change;
+    depth*=1+change;
+    return true;
+}
 
 // A flat road viewed through the calibrated rig gives a metric reference.
 // Check two separate image bands: a wall at constant depth should not vote.
@@ -129,5 +143,58 @@ __global__ void refine(const __grid_constant__ LiveInput input,const float* scal
         result+=sum/total;
     }
     output[i]=result*scales[i/pixels];
+}
+
+// A narrow recess can separate a strip from a panel when viewed off-axis.
+// On a plane inverse depth is affine. Use two samples on each bank to
+// check its slope and never move a nearer silhouette into the background.
+__device__ inline float recess(const float* p,const unsigned char* rgb,int step,float scale) {
+    const float z=*p, left=p[-3*step], right=p[3*step];
+    if (!(left>.3f && right>.3f && left<100.f && right<100.f)) return 0;
+    const float a=z/left, b=z/right;
+    const float mid=.5f*(a+b), slope=(b-a)/6.f;
+    if (!(mid>1.009f && mid<1.065f && fabsf(slope)<.016f)) return 0;
+    const float target=z/mid;
+    if ((z-target)*scale>.35f) return 0;
+
+    int recessed=1;
+    #pragma unroll
+    for (int k=-4;k<=4;++k) {
+        if (!k) continue;
+        const int j=k*step;
+        if (!(p[j]>.3f && p[j]<100.f) || contrast(rgb,rgb+3*j)>24) return 0;
+        const float delta=mid+k*slope-z/p[j];
+        if (abs(k)>=3) {
+            if (fabsf(delta)>.005f) return 0;
+        } else {
+            // Reject a nearer occluder, a deep opening or a broad depression.
+            if (delta<-.005f || delta>.065f) return 0;
+            recessed+=delta>.007f;
+            if (recessed>3) return 0;
+        }
+    }
+    return target;
+}
+
+// Read a single observation and write a separate depth plane. Never feed a
+// repaired value back into its neighbour or borrow from another camera.
+__global__ void repair(const __grid_constant__ LiveInput input,SceneStats* stats,float* output) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=LiveCuda::cameraCount) return;
+    const int x=i%width, y=i%pixels/width;
+    const int rows=i/pixels==4 ? rearRows : height;
+    const auto* p=input.depth+i;
+    const auto* rgb=input.rgb+3*i;
+    const float z=*p, scale=1.f+stats->scaleChange;
+    output[i]=z;
+    if (y>=rows || !(z*scale>.3f && z*scale<100.f)) return;
+    const float h=x>=4 && x+4<width ? recess(p,rgb,1,scale) : 0.f;
+    const float v=y>=4 && y+4<rows ? recess(p,rgb,width,scale) : 0.f;
+    if (h>0 && v>0 && fabsf(h-v)>.005f*z) return;
+    const float target=h>0 && v>0 ? .5f*(h+v) : fmaxf(h,v);
+    if (target*scale>.3f) {
+        output[i]=target;
+        atomicAdd(&stats->repaired,1u);
+    }
 }
 } // namespace ndv::surface

@@ -46,14 +46,19 @@ TensorRT*/
 *.exp
 *.spv
 ndv.build.json
+ndv.json
+!/packaging/ndv.json
 
 # Dataset archives, recordings and reconstruction outputs
 *.tgz
 *.tar
 *.tar.gz
 *.zip
+*.zip.sha256
 *.7z
 *.mp4
+*.rgba
+*.ppm
 *.avi
 *.ndvg
 *.motion

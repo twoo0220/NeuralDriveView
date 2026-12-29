@@ -63,6 +63,10 @@ class RoadTests(TestCase):
 
 
 class LiveTests(TestCase):
+    def test_python_replay_rejects_native_only_backend(self):
+        with self.assertRaisesRegex(ValueError, "native demo"):
+            DepthSource(MagicMock(), 12, True, backend="tensorrt")
+
     @patch("neuraldrive.live_source.torch.cuda.current_device", return_value=0)
     @patch("neuraldrive.live_source.SmallDepth")
     @patch("neuraldrive.live_source.CameraReplay")
